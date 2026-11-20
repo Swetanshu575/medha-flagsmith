@@ -1,0 +1,6 @@
+{
+  "name": "Medha · AI Health Companion",
+  "description": "Hinglish AI health companion with a multi-agent care team (Physician, Ayurveda & Diet, Yoga, Mind & Sleep, Goals coach), animated yoga and exercise guides, and condition-aligned goals for diabetes, thyroid, stress and more.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

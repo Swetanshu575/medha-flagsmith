@@ -1,0 +1,17 @@
+node_modules/
+build/
+dist/
+coverage/
+.DS_Store
+*.log
+.env*
+!.env.example
+
+# Patient data (SQLite DB, saved voice reports) never goes to git
+data/
+*.db
+*.db-shm
+*.db-wal
+
+# Local scratch files
+.tmp_*
