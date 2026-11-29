@@ -3,6 +3,7 @@
 // Explained = the SAME medical content, plus "why the AI flagged this" and an
 //             estimated confidence for each risk signal. Nothing medical is added.
 import { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { CalendarCheck, Siren, X } from 'lucide-react';
 import { EVENT_DOCTOR_BOOKED, EVENT_URGENT_CARE, STYLE_EXPLAINED, type ReportStyle } from './constants';
 import { getReportStyle, track } from './flagsmith';
@@ -17,20 +18,29 @@ const isPlaceholder = (s: string) => /^no\b|not yet captured|not captured/i.test
 const STOP = new Set(['the', 'and', 'with', 'for', 'from', 'that', 'this', 'have', 'has', 'are', 'was', 'not', 'any', 'into', 'your', 'patient']);
 const words = (s: string) => new Set(s.toLowerCase().split(/[^a-z0-9ऀ-ॿ]+/).filter(w => w.length > 3 && !STOP.has(w)));
 
-// Fallback explanation: the patient's own concerns/metrics/lifestyle lines that share
-// keywords with the risk signal. Confidence = how many such lines support it.
-export function explainRisk(risk: string, twin: ReportTwin) {
+// Fallback explanation, built only from what this report already contains:
+// the patient's own concerns/metrics/lifestyle lines that share keywords with the risk
+// signal, and how long the conversation was. Confidence reflects how much evidence the
+// AI had, not how serious anything is.
+export function details(twin: ReportTwin) {
   const s = twin.clinicalSnapshot || {};
-  const pool = [...(s.chiefConcerns || []), ...(s.reportedMetrics || []), ...(s.lifestyleSignals || [])].filter(x => !isPlaceholder(x));
+  return [...(s.chiefConcerns || []), ...(s.reportedMetrics || []), ...(s.lifestyleSignals || [])].filter(x => !isPlaceholder(x) && !/^general health consultation$/i.test(x.trim()));
+}
+export function explainRisk(risk: string, twin: ReportTwin, turns: number) {
+  const pool = details(twin);
   const rw = words(risk);
-  const support = pool.filter(item => [...words(item)].some(w => rw.has(w)));
-  const confidence = support.length >= 2 ? 'High' : support.length === 1 ? 'Medium' : 'Low';
-  return { support, confidence } as const;
+  const support = isPlaceholder(risk) ? pool : pool.filter(item => [...words(item)].some(w => rw.has(w)));
+  const score = support.length + (turns >= 8 ? 2 : turns >= 4 ? 1 : 0);
+  const confidence = score >= 3 ? 'High' : score >= 1 ? 'Medium' : 'Low';
+  const why = isPlaceholder(risk)
+    ? `the AI found none of the warning signs (such as chest pain, breathing trouble or fainting) in your ${turns}-turn conversation${support.length ? `, which covered ${support.slice(0, 2).map(x => `"${x}"`).join(' and ')}` : ''}.`
+    : support.length ? `you mentioned ${support.slice(0, 2).map(x => `"${x}"`).join(' and ')}.` : `it came from the conversation as a whole (${turns} turns); no single detail you gave supports it strongly.`;
+  return { support, confidence, why } as const;
 }
 
 const badgeColor = { High: '#1d7a46', Medium: '#b4530a', Low: '#5b6472' } as const;
 
-export default function ReportView({ reportId, twin }: { reportId: string; twin: ReportTwin }) {
+export default function ReportView({ reportId, twin, turns = 0 }: { reportId: string; twin: ReportTwin; turns?: number }) {
   const [style, setStyle] = useState<ReportStyle | null>(null);
   const [booking, setBooking] = useState<'closed' | 'form' | 'done'>('closed');
   const [urgent, setUrgent] = useState(false);
@@ -52,16 +62,16 @@ export default function ReportView({ reportId, twin }: { reportId: string; twin:
     <div className="mt-2">
       <div style={{ fontSize: 11.5, fontWeight: 800, color: 'var(--color-muted)', letterSpacing: '0.05em' }}>{label.toUpperCase()}</div>
       {items.slice(0, 4).map((it, i) => {
-        if (!(risk && explained) || isPlaceholder(it)) return <div key={i} style={{ fontSize: 13, fontWeight: 600 }}>• {it}</div>;
-        const { support, confidence } = explainRisk(it, twin);
+        if (!(risk && explained)) return <div key={i} style={{ fontSize: 13, fontWeight: 600 }}>• {it}</div>;
+        const { confidence, why } = explainRisk(it, twin, turns);
         return (
           <div key={i} style={{ fontSize: 13, fontWeight: 600, margin: '4px 0' }}>
             • {it}{' '}
-            <span title="AI confidence (estimate)" style={{ fontSize: 11, fontWeight: 800, color: '#fff', background: badgeColor[confidence], borderRadius: 10, padding: '1px 7px' }}>
+            <span title="AI confidence (estimate)" style={{ fontSize: 11, fontWeight: 800, color: '#fff', background: badgeColor[confidence], borderRadius: 10, padding: '1px 7px', whiteSpace: 'nowrap', display: 'inline-block', marginTop: 2 }}>
               AI confidence (estimate): {confidence}
             </span>
             <div style={{ fontSize: 12, color: 'var(--color-ink-2)', fontWeight: 600, marginLeft: 12 }}>
-              Why the AI flagged this: {support.length ? `you mentioned ${support.slice(0, 2).map(x => `"${x}"`).join(' and ')}.` : 'based on the conversation as a whole; no specific detail you gave supports it strongly.'}
+              Why the AI says this: {why}
             </div>
           </div>
         );
@@ -71,6 +81,11 @@ export default function ReportView({ reportId, twin }: { reportId: string; twin:
 
   return (
     <div style={{ marginTop: 10 }} onClick={e => e.stopPropagation()} data-report-style={style}>
+      {explained && (
+        <div style={{ marginTop: 8, padding: '8px 10px', borderRadius: 10, background: 'var(--color-primary-50, #eef7f3)', fontSize: 12.5, fontWeight: 600 }}>
+          <b>How Dr. AI reached this report:</b> {turns} conversation turn{turns === 1 ? '' : 's'}; {details(twin).length ? <>details you gave: {details(twin).slice(0, 3).map(x => `"${x}"`).join(', ')}.</> : <>few specific details were captured, so treat this report as a starting point for a doctor.</>}
+        </div>
+      )}
       {section('Concerns', snap.chiefConcerns)}
       {section('Risk signals', snap.riskSignals, true)}
       {section('Care plan', twin.carePlan)}
@@ -89,7 +104,8 @@ export default function ReportView({ reportId, twin }: { reportId: string; twin:
         </div>
       )}
 
-      {booking !== 'closed' && (
+      {/* Portal: the report card is animated, which would trap a fixed overlay inside it. */}
+      {booking !== 'closed' && createPortal(
         <div className="sheet-backdrop" onClick={() => setBooking('closed')}>
           <div className="sheet" onClick={e => e.stopPropagation()} role="dialog" aria-label="Book a doctor">
             {booking === 'form' ? (
@@ -109,7 +125,8 @@ export default function ReportView({ reportId, twin }: { reportId: string; twin:
               </div>
             )}
           </div>
-        </div>
+        </div>,
+        document.body,
       )}
     </div>
   );

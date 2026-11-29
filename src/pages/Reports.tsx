@@ -179,7 +179,7 @@ export default function Reports({ userId, mode, onNavigate, onPlay }: { userId: 
                 {isOpen && twin && (
                   <div style={{ animation: 'pageIn .3s var(--ease-out) both' }}>
                     {/* A/B test: Flagsmith picks plain or Explained for this patient. */}
-                    <ReportView reportId={r.id} twin={twin} />
+                    <ReportView reportId={r.id} twin={twin} turns={r.transcript?.length || 0} />
                   </div>
                 )}
                 {r.status === 'ready' && (

@@ -29,11 +29,15 @@ Toggle Wars · WeMakeDevs × Flagsmith · November 2026 · **Track 01: Test Some
 | Rollout | 100% of identities, 50/50 |
 | Decision rule | Ship `Explained` only if chance to win ≥ 95%, no SRM, ≥ 50 identities per arm, and the guardrail is not worse |
 
-**What the `Explained` variant adds:** under each risk signal, a "Why the AI flagged this" line quoting the patient's own concerns, metrics or lifestyle details from the same report, and an "AI confidence (estimate)" badge: High (2 or more supporting details), Medium (1) or Low (0). No new medical claim is generated.
+**What the `Explained` variant adds:** a "How Dr. AI reached this report" box (number of conversation turns and the specific details captured), and under each risk signal a "Why the AI says this" line plus an "AI confidence (estimate)" badge. The badge reflects how much evidence the AI had (supporting details from the patient's own report, and conversation length), not how serious anything is. No new medical claim is generated.
 
 | Plain | Explained |
 | --- | --- |
 | ![plain](docs/screenshots/01-report-plain.png) | ![explained](docs/screenshots/02-report-explained.png) |
+
+| Demo booking (no real appointment) | Urgent-care panel (guardrail) |
+| --- | --- |
+| ![booking](docs/screenshots/03-booking-modal.png) | ![urgent](docs/screenshots/04-urgent-care.png) |
 
 ## Results
 
@@ -50,11 +54,21 @@ Flagsmith's own results screen:
 
 ![Flagsmith results](docs/screenshots/07-results.png)
 
-<FILL FROM THE FLAGSMITH RESULTS SCREEN: lift · 95% credible interval · chance to win · SRM>
+| Flagsmith Experimentation | plain (control) | Explained |
+| --- | --- | --- |
+| Exposures | 303 | 298 |
+| Booking rate (`doctor_booked`) | 20.5% | 29.9% |
+| Lift vs control | baseline | **+46.0%** |
+| 95% credible interval | baseline | **+4.7% to +87.2%** |
+| Win probability | 1% | **99%** |
 
-**Verdict under the pre-registered rule:** <FILL: ship Explained / keep plain>
+601 users enrolled (600 simulated plus one developer test visit), split 303 / 298 (50 / 50), with no SRM warning.
 
-**Traffic, honestly.** 600 identities were simulated by `scripts/simulate.mjs --seed 42` (IDs `sim42_*`). The simulator's declared ground truth is booking 20% (plain) vs 26% (Explained), a +30% lift, with urgent-care opens at 8% in both arms. The observed +48% is larger than +30% because 600 patients is a small sample: the credible interval is wide and includes +30%. A handful of further identities came from the developer testing the app. Every flag evaluation and event went through Flagsmith for real. **This shows the experiment pipeline works end to end. It is not evidence about real patients**, which would need real traffic.
+![Exposures](docs/screenshots/07b-exposures.png)
+
+**Verdict under the pre-registered rule: ship `Explained`.** Chance to win 99% (≥ 95% ✔), no SRM ✔, ≥ 50 identities per arm ✔, urgent-care guardrail not worse (6.4% vs 7.0%, within noise) ✔. The experiment is still running in Flagsmith; ending it and serving the winner is a separate, human-approved step.
+
+**Traffic, honestly.** 600 identities were simulated by `scripts/simulate.mjs --seed 42` (IDs `sim42_*`). The simulator's declared ground truth is booking 20% (plain) vs 26% (Explained), a +30% lift, with urgent-care opens at 8% in both arms. The observed +48% is larger than +30% because 600 patients is a small sample: the credible interval is wide and includes +30%. A few further identities came from the developer testing the app in the browser. Every flag evaluation and event went through Flagsmith for real. **This shows the experiment pipeline works end to end. It is not evidence about real patients**, which would need real traffic.
 
 ## How Flagsmith is used (take it away and the experiment doesn't exist)
 

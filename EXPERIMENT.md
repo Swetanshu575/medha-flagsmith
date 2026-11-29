@@ -38,3 +38,12 @@ Otherwise keep `plain` and report the result honestly, including "not enough dat
 - **Real:** any visitors who open a report, with `pt_` IDs.
 
 The README states how much of the final data was simulated.
+
+## Amendment (29 Nov 2026, after the simulator run)
+
+While taking screenshots we found that every saved report's risk signals are placeholders ("No urgent red-flag symptoms captured"), so the original keyword-matching rule made `Explained` look identical to `plain`. We changed the presentation only:
+
+- `Explained` now also shows a "How Dr. AI reached this report" box: the number of conversation turns and the specific details captured.
+- Confidence now counts the supporting details plus conversation length (4+ turns adds 1, 8+ adds 2): High at 3 or more, Medium at 1–2, Low at 0. It describes how much evidence the AI had, not how serious anything is.
+
+Hypothesis, metrics, decision rule and traffic are unchanged. The simulated patients never render the screen, so the results above are not affected. For real patients, this change applies from now on.
