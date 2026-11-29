@@ -1,11 +1,16 @@
 // ─── Client state: persistence (localStorage) + server sync ────────────
 
-import type { AgentId, AgentReply, PatientContext, SafetyResult } from './agents';
+import type { AgentId, AgentReply, PatientContext, SafetyResult, TriageLevel } from './agents';
 import { describePrakriti, type PrakritiResult } from './remedies';
 import {
   METRICS, dateKey, describeTarget,
   type DayLog, type GoalProgress, type HealthScore, type MetricLog, type PlanItem,
 } from './carePlan';
+import { MEDICINE_CLASSES } from './healing';
+import { authHeaders, type Mode } from './auth';
+import type { ToolOutcome } from '../../server/tools';
+
+export type ToolUi = NonNullable<ToolOutcome['ui']>;
 
 export interface UserProfile {
   id: string;
@@ -20,6 +25,10 @@ export interface UserProfile {
   prakriti?: PrakritiResult | null;
   /** ISO date the profile was created on this device */
   joinedAt?: string;
+  /** medicine classes the patient takes (see MEDICINE_CLASSES), for herb-interaction checks */
+  medicines?: string[];
+  /** modern medicine or Ayurveda side of the app */
+  mode?: Mode;
 }
 
 export interface ChatMessage {
@@ -35,6 +44,10 @@ export interface ChatMessage {
   handoff?: AgentId | null;
   safety?: SafetyResult;
   offline?: boolean;
+  triage?: TriageLevel;
+  checkupNote?: string;
+  /** something the app made for this reply: routine chart, diet plan, yoga plan, PDF */
+  ui?: ToolUi;
 }
 
 export const KEYS = {
@@ -48,7 +61,35 @@ export const KEYS = {
   careActions: 'medha_care_actions',
   settings: 'medha_settings',
   voiceGuide: 'medha_voice_guide',
+  checkupNotes: 'medha_checkup_notes',
 };
+
+// ─── Questions for the next doctor visit (from "next_checkup" triage) ──
+
+export interface CheckupNote {
+  id: string;
+  text: string;
+  agent?: AgentId;
+  createdAt: string;
+  done: boolean;
+}
+
+export function loadCheckupNotes(): CheckupNote[] {
+  return load<CheckupNote[]>(KEYS.checkupNotes, []);
+}
+
+export function saveCheckupNotes(notes: CheckupNote[]) {
+  save(KEYS.checkupNotes, notes.slice(0, 50));
+}
+
+/** Adds a note unless the same question is already open. Returns true when added. */
+export function addCheckupNote(text: string, agent?: AgentId): boolean {
+  const notes = loadCheckupNotes();
+  const key = text.trim().toLowerCase();
+  if (!key || notes.some(n => !n.done && n.text.trim().toLowerCase() === key)) return false;
+  saveCheckupNotes([{ id: genId(), text: text.trim(), agent, createdAt: new Date().toISOString(), done: false }, ...notes]);
+  return true;
+}
 
 // ─── Conversations (one thread per chat; server session_id = thread id) ──
 
@@ -60,6 +101,8 @@ export interface ChatThread {
   messages: ChatMessage[];
   /** restored from the server (text only) */
   restored?: boolean;
+  /** which mode this conversation belongs to (history is kept per mode) */
+  mode?: Mode;
 }
 
 export interface AppSettings {
@@ -69,9 +112,9 @@ export interface AppSettings {
 
 export const DEFAULT_SETTINGS: AppSettings = { autoSpeak: false };
 
-export function newThread(messages: ChatMessage[] = []): ChatThread {
+export function newThread(messages: ChatMessage[] = [], mode: Mode = 'medical'): ChatThread {
   const now = new Date().toISOString();
-  return { id: genId(), title: 'New conversation', createdAt: now, updatedAt: now, messages };
+  return { id: genId(), title: 'New conversation', createdAt: now, updatedAt: now, messages, mode };
 }
 
 /** A short, readable title from the first thing the patient asked. */
@@ -157,7 +200,7 @@ export function genId() {
 /** fire-and-forget JSON POST; failures never block the UI */
 export async function post<T = unknown>(path: string, body: unknown): Promise<T | null> {
   try {
-    const res = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    const res = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json', ...authHeaders() }, body: JSON.stringify(body) });
     if (!res.ok) return null;
     return (await res.json()) as T;
   } catch {
@@ -166,8 +209,12 @@ export async function post<T = unknown>(path: string, body: unknown): Promise<T 
 }
 
 export function syncProfile(p: UserProfile) {
-  return post('/api/users', p);
+  return post('/api/users', { ...p, mode: p.mode || 'medical', prakriti_text: describePrakriti(p.prakriti) || '' });
 }
+
+export const modeOf = (p?: { mode?: Mode } | null): Mode => (p?.mode === 'ayurveda' ? 'ayurveda' : 'medical');
+/** Older conversations have no mode: they belong to the medical side. */
+export const threadMode = (t: ChatThread): Mode => (t.mode === 'ayurveda' ? 'ayurveda' : 'medical');
 
 export function syncMetric(userId: string, log: MetricLog) {
   return post('/api/metrics', { userId, id: log.id, metric: log.metric, value: log.value, at: log.at });
@@ -218,5 +265,9 @@ export function buildContext(
     metrics,
     pendingToday: plan.filter(p => !done.has(p.id)).map(p => p.title),
     prakriti: describePrakriti(profile.prakriti) || undefined,
+    mode: modeOf(profile),
+    medicines: profile.medicines?.length
+      ? MEDICINE_CLASSES.filter(m => profile.medicines!.includes(m.id)).map(m => m.label)
+      : undefined,
   };
 }

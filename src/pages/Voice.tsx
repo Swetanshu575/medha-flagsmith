@@ -8,11 +8,13 @@ import { base64ToPcm, pcmToBase64 } from '../lib/audio';
 import { STOP_WORDS, StreamPlayer, TurnDetector, rmsOf } from '../lib/voicePlayer';
 import { careActionId, findMentions, type CareAction, type CareActionKind } from '../lib/careActions';
 import { describePrakriti } from '../lib/remedies';
-import type { UserProfile } from '../lib/store';
+import type { ToolUi, UserProfile } from '../lib/store';
+import { ToolCard } from '../components/ToolCards';
+import { getToken } from '../lib/auth';
 import type { Page } from '../App';
 
 interface Entry { id: string; role: string; text: string; createdAt: string }
-interface ServerMessage { type?: string; audio?: string; interrupted?: boolean; report?: unknown; entry?: Entry; role?: string; text?: string; message?: string }
+interface ServerMessage { type?: string; audio?: string; interrupted?: boolean; report?: unknown; entry?: Entry; role?: string; text?: string; message?: string; ui?: ToolUi; fallback?: string }
 
 interface Props {
   profile: UserProfile;
@@ -22,6 +24,7 @@ interface Props {
   care: CareHandlers;
   onSuggest: (items: { kind: CareActionKind; refId: string }[]) => void;
   onNavigate: (p: Page) => void;
+  onPlay: (ids: string[]) => void;
 }
 
 const STATE_LABEL: Record<VoiceState, { en: string; hi: string }> = {
@@ -52,12 +55,13 @@ function rms(analyser: AnalyserNode, buf: Float32Array<ArrayBuffer>) {
   return Math.sqrt(sum / buf.length);
 }
 
-export default function Voice({ profile, focus, setFocus, actions, care, onSuggest, onNavigate }: Props) {
+export default function Voice({ profile, focus, setFocus, actions, care, onSuggest, onNavigate, onPlay }: Props) {
   const [active, setActive] = useState(false);
   const [connecting, setConnecting] = useState(false);
   const [transcript, setTranscript] = useState<Entry[]>([]);
   const [drafts, setDrafts] = useState<Record<string, string>>({ patient: '', doctor: '' });
   const [error, setError] = useState('');
+  const [tools, setTools] = useState<ToolUi[]>([]);
   const [seconds, setSeconds] = useState(0);
   const [muted, setMuted] = useState(false);
   const [vstate, setVstate] = useState<VoiceState>('idle');
@@ -211,6 +215,7 @@ export default function Voice({ profile, focus, setFocus, actions, care, onSugge
       setSummary(null);
       setConnecting(true);
       setTranscript([]);
+      setTools([]);
       setDrafts({ patient: '', doctor: '' });
       setSeconds(0);
       setMuted(false);
@@ -238,7 +243,7 @@ export default function Voice({ profile, focus, setFocus, actions, care, onSugge
       stream.current = media;
 
       const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const params = new URLSearchParams({ userId: profile.id, focus, hour: String(new Date().getHours()) });
+      const params = new URLSearchParams({ userId: profile.id, focus, hour: String(new Date().getHours()), token: getToken() });
       const prak = describePrakriti(profile.prakriti);
       if (prak) params.set('prakriti', prak);
       const ws = new WebSocket(`${protocol}//${location.host}/live?${params}`);
@@ -296,7 +301,8 @@ export default function Voice({ profile, focus, setFocus, actions, care, onSugge
       ws.onmessage = event => {
         try {
           const msg = JSON.parse(event.data) as ServerMessage;
-          if (msg.type === 'error') { setError(msg.message || 'Error'); stop(false); return; }
+          if (msg.type === 'error') { setError(msg.message || 'The voice line dropped. Please try again.'); stop(false); return; }
+          if (msg.type === 'tool' && msg.ui) { setTools(prev => [...prev, msg.ui!]); return; }
           if (msg.type === 'transcript' && msg.entry) {
             const entry = msg.entry;
             if (entry.role === 'patient') {
@@ -340,7 +346,7 @@ export default function Voice({ profile, focus, setFocus, actions, care, onSugge
         } catch (err) { console.error(err); }
       };
       ws.onclose = () => { cleanupMedia(); wsRef.current = null; setActive(false); setConnecting(false); };
-      ws.onerror = () => { setError('Connection failed. Please check the server and try again.'); stop(false); };
+      ws.onerror = () => { setError('Could not reach the Medha server. Check your internet and try again.'); stop(false); };
     } catch (err) {
       setError(err instanceof Error ? (err.name === 'NotAllowedError' ? 'Microphone permission is needed for a voice consult.' : err.message) : 'Could not start the call');
       stop(false);
@@ -420,10 +426,20 @@ export default function Voice({ profile, focus, setFocus, actions, care, onSugge
             <div className="bubble" style={{ borderStyle: 'dashed' }}>{text}<span className="caret" /></div>
           </div>
         ))}
+        {tools.map((ui, i) => (
+          <div key={`tool-${i}`} className="msg ai" style={{ display: 'block' }}>
+            <ToolCard ui={ui} mode={focus === 'ayurveda' ? 'ayurveda' : 'medical'} onPlay={onPlay} />
+          </div>
+        ))}
         <div ref={endRef} />
       </div>
 
-      {error && <div className="safety-card" style={{ margin: '0 14px 8px' }} role="alert">{error}</div>}
+      {error && (
+        <div className="safety-card" style={{ margin: '0 14px 8px' }} role="alert">
+          {error}
+          <button className="btn btn-sm btn-primary" style={{ marginTop: 8 }} onClick={() => onNavigate('coach')}>Continue in chat · चैट में बात करें</button>
+        </div>
+      )}
 
       <div className="call-controls">
         {active ? (

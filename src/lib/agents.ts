@@ -163,9 +163,27 @@ export interface PatientContext {
   pendingToday: string[];
   /** Ayurvedic body type, e.g. "Vata-Pitta (Vata 50%, Pitta 38%, Kapha 12%)" */
   prakriti?: string;
+  /** kinds of medicine the patient takes, e.g. ["Sugar / insulin", "Thyroid"] */
+  medicines?: string[];
+  /** which side of the app the patient is in: modern medicine or Ayurveda */
+  mode?: 'medical' | 'ayurveda';
 }
 
+/** How much medical attention a message needs — doctor talk only when it matters. */
+export const TRIAGE_LEVELS = ['emergency', 'doctor_today', 'next_checkup', 'self_care'] as const;
+export type TriageLevel = typeof TRIAGE_LEVELS[number];
+export const TRIAGE_META: Record<TriageLevel, { label: string; emoji: string; rank: number }> = {
+  emergency: { label: 'Emergency — call 112 / 108', emoji: '🔴', rank: 3 },
+  doctor_today: { label: 'Talk to your doctor today', emoji: '🟠', rank: 2 },
+  next_checkup: { label: 'Saved for next check-up', emoji: '🟡', rank: 1 },
+  self_care: { label: 'Self-care', emoji: '🟢', rank: 0 },
+};
+
 export interface AgentReply {
+  /** triage tier for this reply */
+  triage?: TriageLevel;
+  /** short question for the patient's next doctor visit (next_checkup only) */
+  checkupNote?: string;
   agent: AgentId;
   routedBy: 'user' | 'keywords' | 'ai' | 'continuity' | 'safety';
   reply: string;

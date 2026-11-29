@@ -1,7 +1,7 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { motion } from 'motion/react';
 import {
-  Check, ChevronLeft, ChevronRight, Download, FileText, Flame, History, Leaf, MessageCircle, Mic, Pencil, RotateCcw, Sparkles, Volume2, X,
+  Check, ChevronLeft, LogOut, ChevronRight, ClipboardList, Download, FileText, Flame, History, Leaf, MessageCircle, Mic, Pencil, RotateCcw, Sparkles, Trash2, Volume2, X,
 } from 'lucide-react';
 import { MedhaWordmark } from '../components/MedhaLogo';
 import { CareActionList, type CareHandlers } from '../components/CareActions';
@@ -9,10 +9,49 @@ import { AgentAvatar } from '../components/ui';
 import type { CareAction } from '../lib/careActions';
 import { CONDITIONS_CATALOG, TREATMENT_TRACKS } from '../lib/medicalData';
 import { DOSHA_META } from '../lib/remedies';
-import { hasUserMessages, threadAgents, type AppSettings, type ChatThread, type UserProfile } from '../lib/store';
-import type { HealthScore } from '../lib/carePlan';
+import { hasUserMessages, loadCheckupNotes, saveCheckupNotes, threadAgents, type AppSettings, type CheckupNote, type ChatThread, type UserProfile } from '../lib/store';
+import type { HealthScore, MetricLog } from '../lib/carePlan';
+import { HealingProfile } from '../components/HealingProfile';
 import type { HealTab } from './Heal';
 import type { Page } from '../App';
+import { authGet, type Mode } from '../lib/auth';
+
+interface HistoryEntry { id: string; mode: Mode; createdAt: string; snapshot: Record<string, unknown>; changes: string[] }
+
+const FIELD_LABEL: Record<string, string> = {
+  name: 'Name', age: 'Age', gender: 'Gender', conditions: 'Conditions', medicines: 'Medicines', prakriti: 'Prakriti', treatment_preference: 'Care track',
+};
+
+function ProfileHistory({ mode }: { mode: Mode }) {
+  const [items, setItems] = useState<HistoryEntry[] | null>(null);
+  useEffect(() => {
+    authGet<{ history: HistoryEntry[] }>(`/api/profile/history?mode=${mode}`).then(d => setItems(d?.history || []));
+  }, [mode]);
+  if (!items) return null;
+  return (
+    <>
+      <div className="profile-section-label">{mode === 'ayurveda' ? 'Ayurvedic profile history · आयुर्वेद इतिहास' : 'Medical profile history · इतिहास'}</div>
+      <div className="card" style={{ padding: '10px 14px' }}>
+        {items.length === 0 && <div style={{ fontSize: 13, color: 'var(--color-muted)', fontWeight: 600 }}>Changes to your {mode} profile are saved here with the date.</div>}
+        {items.slice(0, 8).map((h, i) => (
+          <div key={h.id} className="hist-row">
+            <span className="hist-dot" />
+            <div className="flex-1 min-w-0">
+              <div style={{ fontSize: 13, fontWeight: 800 }}>
+                {i === items.length - 1 ? 'Profile created' : `Updated ${h.changes.map(c => FIELD_LABEL[c] || c).join(', ')}`}
+              </div>
+              <div style={{ fontSize: 12, color: 'var(--color-muted)', fontWeight: 600 }}>
+                {new Date(h.createdAt.includes('T') ? h.createdAt : `${h.createdAt.replace(' ', 'T')}Z`).toLocaleString(undefined, { day: 'numeric', month: 'short', year: 'numeric', hour: 'numeric', minute: '2-digit' })}
+                {Array.isArray(h.snapshot.conditions) && (h.snapshot.conditions as string[]).length ? ` · ${(h.snapshot.conditions as string[]).join(', ').replace(/_/g, ' ')}` : ''}
+                {mode === 'ayurveda' && h.snapshot.prakriti ? ` · ${String(h.snapshot.prakriti).split('(')[0]}` : ''}
+              </div>
+            </div>
+          </div>
+        ))}
+      </div>
+    </>
+  );
+}
 
 interface Props {
   profile: UserProfile;
@@ -21,6 +60,7 @@ interface Props {
   threads: ChatThread[];
   actions: CareAction[];
   care: CareHandlers;
+  logs: MetricLog[];
   settings: AppSettings;
   voiceGuide: boolean;
   onSettings: (s: AppSettings) => void;
@@ -32,6 +72,8 @@ interface Props {
   onOpenHeal: (tab: HealTab) => void;
   onExport: () => void;
   onReset: () => void;
+  onLogout: () => void;
+  mode: Mode;
 }
 
 const GENDERS = ['Female', 'Male', 'Other'];
@@ -41,6 +83,8 @@ export default function Profile(p: Props) {
   const [editing, setEditing] = useState(false);
   const [editingMe, setEditingMe] = useState(false);
   const [conds, setConds] = useState(profile.conditions);
+  const [notes, setNotes] = useState<CheckupNote[]>(loadCheckupNotes);
+  const updateNotes = (n: CheckupNote[]) => { setNotes(n); saveCheckupNotes(n); };
   const [me, setMe] = useState({ name: profile.name, age: profile.age ? String(profile.age) : '', gender: profile.gender, phone: profile.phone });
 
   const toggle = (k: string) => setConds(prev => (prev.includes(k) ? prev.filter(x => x !== k) : [...prev, k]));
@@ -98,7 +142,7 @@ export default function Profile(p: Props) {
           <div className="field"><label htmlFor="pf-name">Name</label><input id="pf-name" className="input" value={me.name} onChange={e => setMe({ ...me, name: e.target.value })} /></div>
           <div className="grid grid-cols-2 gap-2">
             <div className="field"><label htmlFor="pf-age">Age</label><input id="pf-age" className="input" inputMode="numeric" value={me.age} onChange={e => setMe({ ...me, age: e.target.value.replace(/\D/g, '').slice(0, 3) })} /></div>
-            <div className="field"><label htmlFor="pf-phone">Phone (optional)</label><input id="pf-phone" className="input" inputMode="tel" value={me.phone} onChange={e => setMe({ ...me, phone: e.target.value })} /></div>
+            <div className="field"><label htmlFor="pf-phone">Mobile (verified login)</label><input id="pf-phone" className="input" inputMode="tel" value={me.phone} readOnly /></div>
           </div>
           <div className="flex gap-1.5 mb-3">
             {GENDERS.map(g => <button key={g} className={`filter-chip ${me.gender === g ? 'on' : ''}`} onClick={() => setMe({ ...me, gender: g })}>{g}</button>)}
@@ -168,6 +212,38 @@ export default function Profile(p: Props) {
         </button>
       </div>
 
+      {/* ── Healing profile: dosha balance, lab trends, medicine ⇄ herb map ── */}
+      <div className="profile-section-label">Healing profile · हीलिंग प्रोफ़ाइल</div>
+      <HealingProfile
+        profile={profile} logs={p.logs} actions={p.actions} onUpdate={onUpdate}
+        onTakeQuiz={() => p.onOpenHeal('prakriti')} onLogReading={() => onNavigate('goals')}
+      />
+
+      {/* ── Questions saved by the care team for the next doctor visit ── */}
+      <div className="profile-section-label">Questions for your next visit · अगली मुलाक़ात के सवाल</div>
+      <div className="card" style={{ padding: 6 }}>
+        {notes.length === 0 ? (
+          <div className="row-btn" style={{ cursor: 'default' }}>
+            <div className="row-icon"><ClipboardList size={18} /></div>
+            <div className="flex-1" style={{ fontSize: 12.5, color: 'var(--color-muted)', fontWeight: 600 }}>
+              Nothing yet. When something is worth asking your doctor (but isn’t urgent), your care team quietly saves it here.
+            </div>
+          </div>
+        ) : notes.map(n => (
+          <div key={n.id} className="row-btn" style={{ cursor: 'default' }}>
+            <input type="checkbox" checked={n.done} aria-label={n.done ? 'Mark as not asked' : 'Mark as asked'}
+              onChange={() => updateNotes(notes.map(x => x.id === n.id ? { ...x, done: !x.done } : x))} />
+            <div className="flex-1 min-w-0">
+              <div style={{ fontSize: 14, fontWeight: 700, textDecoration: n.done ? 'line-through' : 'none', opacity: n.done ? 0.55 : 1 }}>{n.text}</div>
+              <div style={{ fontSize: 11.5, color: 'var(--color-muted)', fontWeight: 700 }}>
+                {new Date(n.createdAt).toLocaleDateString(undefined, { day: 'numeric', month: 'short' })}
+              </div>
+            </div>
+            <button className="icon-btn" aria-label="Delete question" onClick={() => updateNotes(notes.filter(x => x.id !== n.id))}><Trash2 size={15} /></button>
+          </div>
+        ))}
+      </div>
+
       {/* ── My activity ── */}
       <div className="profile-section-label">My activity · मेरी गतिविधि</div>
       <div className="card" style={{ padding: 6 }}>
@@ -194,7 +270,7 @@ export default function Profile(p: Props) {
         <div className="divider" style={{ margin: '4px 10px' }} />
         {[
           { icon: <Mic size={18} />, label: 'Voice consultation', sub: 'Talk to Medha in Hinglish', onClick: () => onNavigate('voice') },
-          { icon: <FileText size={18} />, label: 'Consultation reports', sub: 'PDF reports from voice calls', onClick: () => onNavigate('reports') },
+          { icon: <FileText size={18} />, label: 'Reports, routine & PDFs', sub: 'Health and yoga PDFs, routine chart, consultations', onClick: () => onNavigate('reports') },
         ].map(row => (
           <button key={row.label} onClick={row.onClick} className="row-btn">
             <div className="row-icon">{row.icon}</div>
@@ -221,6 +297,8 @@ export default function Profile(p: Props) {
           <ChevronRight size={18} color="var(--color-muted)" />
         </button>
       )}
+
+      <ProfileHistory mode={p.mode} />
 
       {/* ── Settings ── */}
       <div className="profile-section-label">Settings & data · सेटिंग्स</div>
@@ -251,7 +329,10 @@ export default function Profile(p: Props) {
         </button>
       </div>
 
-      <button className="btn btn-ghost btn-block mt-4" onClick={() => { if (confirm('This erases your profile, conversations, plan history and readings on this device. Continue?')) p.onReset(); }}>
+      <button className="btn btn-ghost btn-block mt-4" onClick={p.onLogout}>
+        <LogOut size={17} /> Log out · लॉग आउट
+      </button>
+      <button className="btn btn-ghost btn-block mt-2" onClick={() => { if (confirm('This erases your profile, conversations, plan history and readings on this device. Continue?')) p.onReset(); }}>
         <RotateCcw size={17} /> Start fresh · नया शुरू करें
       </button>
 

@@ -9,12 +9,12 @@ import { EXERCISE_MAP } from '../lib/exercises';
 import { CONDITIONS_CATALOG, TREATMENT_TRACKS } from '../lib/medicalData';
 import { genId, type UserProfile } from '../lib/store';
 
-export default function Onboarding({ onComplete }: { onComplete: (p: UserProfile) => void }) {
+export default function Onboarding({ onComplete, account }: { onComplete: (p: UserProfile) => void; account?: { id: string; phone: string } }) {
   const [step, setStep] = useState(0);
   const [name, setName] = useState('');
   const [age, setAge] = useState('');
   const [gender, setGender] = useState('');
-  const [phone, setPhone] = useState('');
+  const [phone, setPhone] = useState(account?.phone || '');
   const [conditions, setConditions] = useState<string[]>([]);
   const [pref, setPref] = useState('both');
 
@@ -24,7 +24,7 @@ export default function Onboarding({ onComplete }: { onComplete: (p: UserProfile
   const toggle = (k: string) => setConditions(prev => (prev.includes(k) ? prev.filter(x => x !== k) : [...prev, k]));
 
   const finish = () => onComplete({
-    id: genId(),
+    id: account?.id || genId(),
     name: name.trim(),
     age: parseInt(age) || 0,
     gender,
@@ -106,8 +106,8 @@ export default function Onboarding({ onComplete }: { onComplete: (p: UserProfile
             </div>
           </div>
           <div className="field">
-            <label htmlFor="ob-phone">Phone (optional) · फ़ोन</label>
-            <input id="ob-phone" className="input" type="tel" placeholder="+91 98765 43210" value={phone} onChange={e => setPhone(e.target.value)} />
+            <label htmlFor="ob-phone">{account ? 'Verified mobile · फ़ोन' : 'Phone (optional) · फ़ोन'}</label>
+            <input id="ob-phone" className="input" type="tel" placeholder="+91 98765 43210" value={phone} readOnly={Boolean(account)} onChange={e => setPhone(e.target.value)} />
           </div>
           <div className="flex gap-3 mt-auto pt-4">
             <Back />

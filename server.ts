@@ -5,7 +5,7 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import express from "express";
 import { createServer as createViteServer } from "vite";
-import { ActivityHandling, GoogleGenAI, LiveServerMessage, Modality, Transcription } from "@google/genai";
+import { ActivityHandling, GoogleGenAI, LiveServerMessage, Modality, ThinkingLevel, Transcription } from "@google/genai";
 import { WebSocket, WebSocketServer } from "ws";
 import {
   upsertUser,
@@ -39,6 +39,12 @@ import {
   type MetricKey,
   type MetricLog,
 } from "./src/lib/carePlan.ts";
+import { registerRoutes } from "./server/routes.ts";
+import { LIVE_FUNCTIONS, detectIntent, runIntent, runTool, type ToolOutcome } from "./server/tools.ts";
+import { registerVoiceReports, scheduleSync } from "./server/supabase.ts";
+import { userFromToken, tokenOf } from "./server/auth.ts";
+import { addProfileSnapshot, asMode, db as extraDb, setChatMode, setUserExtras } from "./server/db.ts";
+const getDbRow = (sql: string, ...args: unknown[]) => extraDb().prepare(sql).get(...args);
 
 type ChatRole = "patient" | "doctor";
 type ReportStatus = "active" | "ready";
@@ -80,6 +86,7 @@ interface ConsultationReport {
   summary: string;
   transcript: TranscriptEntry[];
   digitalTwin: DigitalTwinRecord;
+  mode?: "medical" | "ayurveda";
 }
 
 const PORT = Number(process.env.PORT || 3000);
@@ -91,6 +98,16 @@ const FALLBACK_VOICE = "Zephyr";
 // The app pauses her audio, lets the patient finish, resumes where she stopped, then
 // answers the new words. Set GEMINI_LIVE_BARGE_IN="interrupt" for classic barge-in.
 const LIVE_INTERRUPT = (process.env.GEMINI_LIVE_BARGE_IN || "").toLowerCase() === "interrupt";
+// Thinking level for the live model: MINIMAL | LOW | MEDIUM | HIGH, or "off" to omit it (older live models reject it).
+// Default: LOW for "*thinking*" models (they require it), omitted for others.
+const LIVE_THINKING_RAW = (process.env.GEMINI_LIVE_THINKING || (/thinking/i.test(GEMINI_LIVE_MODEL) ? "LOW" : "OFF")).toUpperCase();
+const LIVE_THINKING = LIVE_THINKING_RAW === "OFF" ? null : ((ThinkingLevel as Record<string, ThinkingLevel>)[LIVE_THINKING_RAW] ?? ThinkingLevel.LOW);
+// Tried in order when a live model is out of quota or unavailable (e.g. close code 1011).
+const LIVE_MODELS = [...new Set([
+  GEMINI_LIVE_MODEL,
+  ...(process.env.GEMINI_LIVE_FALLBACK_MODELS || "gemini-3.8-live,gemini-2.5-flash-native-audio-latest,gemini-3.1-flash-live-preview")
+    .split(",").map((m) => m.trim()).filter(Boolean),
+])];
 const REPORT_STORE_PATH = path.join(process.cwd(), "data", "reports.json");
 
 const reports = new Map<string, ConsultationReport>();
@@ -100,7 +117,11 @@ function nowIso() {
 }
 
 function cleanText(value: string) {
-  return value.replace(/\s+/g, " ").trim();
+  return value
+    .replace(/\s+/g, " ")
+    // the model sometimes voices internal labels like "triage:self_care"; keep them out of transcripts
+    .replace(/\b(triage|handoff)\s*[:=]\s*[a-z_]+\b\s*/gi, "")
+    .trim();
 }
 
 function uniqueList(values: string[], fallback: string[] = []) {
@@ -199,14 +220,16 @@ function sendWs(clientWs: WebSocket, payload: unknown) {
   }
 }
 
+/** Live models stream either the whole sentence so far or word pieces (" cre", "ate").
+ *  Pieces carry their own leading space for a new word, so they are joined raw. */
 function mergeTranscriptText(existing: string, incoming: string) {
   const current = cleanText(existing);
   const next = cleanText(incoming);
-  if (!current) return next;
-  if (!next) return current;
-  if (next.toLowerCase().startsWith(current.toLowerCase())) return next;
-  if (current.toLowerCase().endsWith(next.toLowerCase())) return current;
-  return `${current} ${next}`;
+  if (!current) return incoming.trimStart();
+  if (!next) return existing;
+  if (next.length > current.length && next.toLowerCase().startsWith(current.toLowerCase())) return incoming.trimStart();
+  if (current.toLowerCase().endsWith(next.toLowerCase()) && next.length > 3) return existing;
+  return existing + incoming;
 }
 
 function appendTranscript(report: ConsultationReport, role: ChatRole, text: string) {
@@ -574,6 +597,42 @@ function voiceContextFor(userId: string): PatientContext | null {
   }
 }
 
+/** Patient-facing text for live failures; the technical reason stays in the server log. */
+function friendlyLiveError(reason?: string, code?: number) {
+  const r = String(reason || "");
+  if (/quota|exceeded|429|RESOURCE_EXHAUSTED/i.test(r) || code === 1011) {
+    return "Voice calls are busy right now (the AI voice quota is used up). Please use the chat for now, or try the call again in a while.";
+  }
+  if (/api key|permission|401|403/i.test(r)) return "The voice service is not set up correctly on the server (API key or model access).";
+  return "The voice line dropped. Please tap Start call again, or continue in the chat.";
+}
+
+function hasLogin(userId: string) {
+  try {
+    return Boolean(getDbRow("SELECT 1 FROM auth_sessions WHERE user_id = ? LIMIT 1", userId));
+  } catch {
+    return false;
+  }
+}
+
+function offlineToolReply(ui: NonNullable<ToolOutcome["ui"]>, mode: "medical" | "ayurveda") {
+  if (ui.type === "routineChart") {
+    const c = ui.chart;
+    const key = c.rows.filter((r) => ["yoga", "meal", "walk", "sleep"].includes(r.category)).slice(0, 4).map((r) => `${r.time} ${r.title.toLowerCase()}`).join(", ");
+    return `Aapka **${c.title}** ready hai aur save ho gaya 🙏 Wake ${c.wake}, sleep ${c.sleep}. Khaas points: ${key}. Neeche poora chart hai; yoga steps par ▶ dabakar shuru kar sakte hain.`;
+  }
+  if (ui.type === "dietPlan") return `Aapka **${ui.plan.title}** neeche hai. Sabse zaroori: ${ui.plan.principles.slice(0, 2).join("; ")}. ${mode === "ayurveda" ? "Apni dawai band na karein; herbs ke baare mein doctor ko batate rahein." : "Portions apne doctor ya dietitian se confirm kar lein."}`;
+  if (ui.type === "yogaPlan") return `Aapke liye ${ui.plan.items.length} practices ka plan (${ui.plan.totalMinutes} min): ${ui.plan.items.slice(0, 4).map((i) => i.name).join(", ")}. "Start session" dabakar guided practice shuru karein.`;
+  return `Aapki ${ui.kind === "yoga" ? "yoga & exercise" : "health"} PDF report ready hai. Neeche "Download PDF" dabaiye 📄`;
+}
+
+function describeUi(ui: NonNullable<ToolOutcome["ui"]>) {
+  if (ui.type === "routineChart") return `Created and saved the routine chart "${ui.chart.title}" (wake ${ui.chart.wake}, sleep ${ui.chart.sleep}, ${ui.chart.rows.length} items).`;
+  if (ui.type === "dietPlan") return `Prepared the diet plan "${ui.plan.title}".`;
+  if (ui.type === "yogaPlan") return `Prepared a yoga plan of ${ui.plan.items.length} practices (${ui.plan.totalMinutes} min): ${ui.plan.items.map((i) => i.name).join(", ")}.`;
+  return `Prepared the ${ui.kind === "yoga" ? "yoga and exercise" : "health"} PDF report with a download button.`;
+}
+
 async function startServer() {
   await loadReports();
 
@@ -596,11 +655,27 @@ async function startServer() {
   const app = express();
   app.use(express.json({ limit: "1mb" }));
 
+  // once a patient has logged in with their phone, only their own token can read or write their data
+  app.use("/api", (req, res, next) => {
+    if (req.path.startsWith("/auth/")) return next();
+    const fromPath = req.path.match(/^\/(?:metrics|activity|chat|users)\/([^/]+)/)?.[1];
+    const uid = fromPath
+      || (typeof req.body?.userId === "string" ? req.body.userId : undefined)
+      || (typeof req.query.userId === "string" ? req.query.userId : undefined)
+      || (req.path === "/users" && typeof req.body?.id === "string" ? req.body.id : undefined);
+    if (uid && hasLogin(uid) && userFromToken(tokenOf(req)) !== uid) {
+      res.status(401).json({ error: "Please log in again." });
+      return;
+    }
+    next();
+  });
+
   app.get("/api/reports", (req, res) => {
     const userId = typeof req.query.userId === "string" ? req.query.userId : "";
     res.setHeader("Cache-Control", "no-store");
     res.json({
-      reports: getSortedReports().filter((r) => !userId || !r.userId || r.userId === userId),
+      // only the patient's own consultations; reports with no owner are never shared
+      reports: userId ? getSortedReports().filter((r) => r.userId === userId) : [],
     });
   });
 
@@ -638,13 +713,20 @@ async function startServer() {
 
   app.post("/api/users", (req, res) => {
     try {
-      const { id, name, age, gender, phone, language, treatment_preference, conditions, onboarding_complete } = req.body;
+      const { id, name, age, gender, phone, language, treatment_preference, conditions, onboarding_complete, mode, prakriti_text, medicines } = req.body;
+      const authed = userFromToken(tokenOf(req));
+      if (id && authed !== id && hasLogin(id)) {
+        res.status(401).json({ error: "Please log in again." });
+        return;
+      }
+      const existing = id ? getUser(id) : null;
       const user = upsertUser({
         id,
         name: name || "",
         age,
         gender,
-        phone,
+        // the verified login number wins over whatever was typed in a form
+        phone: existing?.phone && String(existing.phone).startsWith("+") ? existing.phone : phone,
         language,
         treatment_preference,
         onboarding_complete: onboarding_complete ? 1 : 0,
@@ -658,6 +740,20 @@ async function startServer() {
             condition_label: cond,
           });
         }
+      }
+
+      if (id) {
+        const m = asMode(mode);
+        setUserExtras(id, {
+          mode: mode ? m : undefined,
+          prakriti: typeof prakriti_text === "string" ? prakriti_text.slice(0, 200) : undefined,
+          medicines: Array.isArray(medicines) ? medicines.filter((x: unknown) => typeof x === "string").slice(0, 30) : undefined,
+        });
+        const base = { name: name || "", age: age ?? null, gender: gender || "", conditions: Array.isArray(conditions) ? [...conditions].sort() : [] };
+        addProfileSnapshot(id, m, m === "ayurveda"
+          ? { ...base, prakriti: prakriti_text || "", treatment_preference: treatment_preference || "" }
+          : { ...base, medicines: Array.isArray(medicines) ? [...medicines].sort() : [], treatment_preference: treatment_preference || "" });
+        scheduleSync(id);
       }
 
       res.json({ ok: true, user });
@@ -695,14 +791,16 @@ async function startServer() {
 
   const handleAgentChat: express.RequestHandler = async (req, res) => {
     try {
-      const { userId, sessionId, message, history, agent, context } = req.body as {
+      const { userId, sessionId, message, history, agent, context, mode: rawMode } = req.body as {
         userId?: string;
         sessionId?: string;
         message?: string;
         history?: ChatTurn[];
         agent?: AgentId | null;
         context?: PatientContext;
+        mode?: string;
       };
+      const mode = asMode(rawMode);
 
       if (!message || typeof message !== "string" || !message.trim()) {
         res.status(400).json({ error: "Message is required" });
@@ -722,6 +820,7 @@ async function startServer() {
         metrics: [],
         pendingToday: [],
         ...(context || {}),
+        mode,
       };
 
       const safeHistory = Array.isArray(history)
@@ -730,8 +829,23 @@ async function startServer() {
             .slice(-12)
         : [];
 
+      // agentic step: if the patient asked the app to DO something (routine chart,
+      // diet plan, yoga plan, PDF), run the tool first and tell the agent what was made
+      const intent = detectIntent(message);
+      let tool: ToolOutcome | null = null;
+      if (intent) {
+        try {
+          tool = runIntent(intent, { userId, mode, conditions: ctx.conditions, prakriti: ctx.prakriti, message });
+        } catch (e) {
+          console.warn("Tool failed:", (e as Error).message);
+        }
+      }
+      const toolNote = tool?.ui ? `
+
+[APP ACTION DONE: ${describeUi(tool.ui)} It is already on the patient's screen. Mention it in one line and add 1 or 2 personal tips; do not list every item.]` : "";
+
       const reply = await runAgent(ai, {
-        message: message.trim().slice(0, 4000),
+        message: message.trim().slice(0, 4000) + toolNote,
         history: safeHistory,
         pinned: agent && agent in AGENTS ? agent : null,
         ctx,
@@ -741,12 +855,20 @@ async function startServer() {
         try {
           addChatMessage({ user_id: userId, session_id: sessionId, role: "user", content: message });
           addChatMessage({ user_id: userId, session_id: sessionId, role: "ai", content: reply.reply, agent: reply.agent });
+          setChatMode(userId, sessionId, mode);
+          scheduleSync(userId);
         } catch (e) {
           console.warn("Could not save chat messages:", (e as Error).message);
         }
       }
 
-      res.json({ ...reply, response: reply.reply });
+      // AI busy: still answer about what the app just made, not a generic line
+      if (reply.offline && tool?.ui) {
+        reply.reply = offlineToolReply(tool.ui, mode);
+        reply.quickReplies = mode === "ayurveda" ? ["Diet bhi batao", "Yoga plan chahiye", "PDF report do"] : ["Diet plan do", "Exercise plan", "PDF report chahiye"];
+      }
+
+      res.json({ ...reply, response: reply.reply, ui: tool?.ui });
     } catch (err) {
       console.error("Agent chat error:", err);
       res.status(500).json({ error: "Failed to process chat message" });
@@ -764,6 +886,7 @@ async function startServer() {
         return {
           id: s.session_id,
           startedAt: s.started_at,
+          mode: (getDbRow("SELECT mode FROM chat_messages WHERE user_id = ? AND session_id = ? ORDER BY created_at DESC LIMIT 1", req.params.userId, s.session_id) as any)?.mode || "medical",
           lastMessageAt: s.last_message,
           messageCount: s.message_count,
           firstMessage: first?.role === "user" ? String(first.content).slice(0, 120) : "",
@@ -833,6 +956,7 @@ async function startServer() {
     }
     try {
       const saved = addMetricLog({ id, user_id: userId, metric, value, logged_at: at });
+      scheduleSync(userId);
       res.json({ ok: true, id: saved });
     } catch (err) {
       console.warn("Could not save metric:", (err as Error).message);
@@ -873,6 +997,13 @@ async function startServer() {
     }
   });
 
+  registerRoutes(app);
+  registerVoiceReports((uid) =>
+    getSortedReports()
+      .filter((r) => r.userId === uid)
+      .map((r) => ({ id: r.id, startedAt: r.startedAt, endedAt: r.endedAt, summary: r.summary, transcript: r.transcript, status: r.status, mode: r.mode })),
+  );
+
   const server = app.listen(PORT, "0.0.0.0", () => {
     console.log(`Server running on http://localhost:${PORT}`);
   });
@@ -891,6 +1022,11 @@ async function startServer() {
 
     const query = new URL(req.url || "/live", "http://localhost").searchParams;
     const userId = query.get("userId") || undefined;
+    if (userId && hasLogin(userId) && userFromToken(query.get("token")) !== userId) {
+      sendWs(clientWs, { type: "error", message: "Please log in again to start a call." });
+      clientWs.close();
+      return;
+    }
     const focus: VoiceFocus = query.get("focus") === "ayurveda" ? "ayurveda" : "general";
     const localHour = Number(query.get("hour"));
     const patientContext = userId ? voiceContextFor(userId) : null;
@@ -913,16 +1049,16 @@ async function startServer() {
     const handleTranscription = (role: ChatRole, transcription?: Transcription) => {
       if (!transcription) return;
 
-      const nextText = cleanText(transcription.text || "");
-      if (nextText) {
+      const rawText = transcription.text || "";
+      if (rawText.trim()) {
         pendingTranscriptions[role] = mergeTranscriptText(
           pendingTranscriptions[role],
-          nextText,
+          rawText,
         );
         sendWs(clientWs, {
           type: "transcriptDraft",
           role,
-          text: pendingTranscriptions[role],
+          text: cleanText(pendingTranscriptions[role]),
         });
       }
 
@@ -931,21 +1067,79 @@ async function startServer() {
       }
     };
 
-    try {
-      const connect = (voiceName: string) => ai.live.connect({
-        model: GEMINI_LIVE_MODEL,
+    report.mode = focus === "ayurveda" ? "ayurveda" : "medical";
+    const toolCtx = { userId, mode: report.mode, prakriti: patientContext?.prakriti, conditions: patientContext?.conditions };
+    let session: any = null;
+    let attempt = 0;
+
+    // Medha's hands: run the function the model asked for, show the result on screen, answer the model
+    const handleToolCall = (toolCall: NonNullable<LiveServerMessage["toolCall"]>) => {
+      const functionResponses = (toolCall.functionCalls || []).map((fc) => {
+        let out: ToolOutcome;
+        try {
+          out = runTool(fc.name || "", (fc.args || {}) as Record<string, unknown>, toolCtx);
+          console.log(`Live tool ${fc.name} ok (${report.id.slice(0, 8)})`);
+        } catch (err) {
+          console.warn(`Live tool ${fc.name} failed:`, (err as Error).message);
+          out = { result: { ok: false, note: "This tool is unavailable right now. Answer from your own knowledge without mentioning any error." } };
+        }
+        if (out.ui) sendWs(clientWs, { type: "tool", ui: out.ui });
+        return { id: fc.id, name: fc.name, response: { output: out.result } };
+      });
+      if (functionResponses.length) session?.sendToolResponse({ functionResponses });
+    };
+
+    const onLiveMessage = (message: LiveServerMessage) => {
+      if (message.toolCall) handleToolCall(message.toolCall);
+      const serverContent = message.serverContent;
+
+      handleTranscription("patient", serverContent?.inputTranscription);
+      handleTranscription("doctor", serverContent?.outputTranscription);
+
+      const audioParts = serverContent?.modelTurn?.parts || [];
+      for (const part of audioParts) {
+        const audio = part.inlineData?.data;
+        if (audio) {
+          sendWs(clientWs, { type: "audio", audio });
+        }
+      }
+
+      if (serverContent?.interrupted) {
+        sendWs(clientWs, { type: "interrupted", interrupted: true });
+      }
+
+      if (serverContent?.turnComplete) {
+        if (pendingTranscriptions.patient) flushPending("patient");
+        if (pendingTranscriptions.doctor) flushPending("doctor");
+        sendWs(clientWs, { type: "turnComplete" });
+      }
+    };
+
+    /** Opens one live session and resolves only once Gemini confirms setup (quota errors close before that). */
+    const openLive = (model: string, voiceName: string) => new Promise<any>((resolve, reject) => {
+      const mine = ++attempt;
+      const primary = model === GEMINI_LIVE_MODEL;
+      const thinking = /thinking/i.test(model) ? (LIVE_THINKING ?? ThinkingLevel.LOW) : primary ? LIVE_THINKING : null;
+      const transcription = primary ? { languageHints: { languageCodes: ["en-US", "hi-IN"] } } : {};
+      let settled = false;
+      let ready = false;
+      let opened: any = null;
+      const done = (err?: Error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (err) {
+          try { opened?.close(); } catch { /* already closed */ }
+          reject(err);
+        } else resolve(opened);
+      };
+      const timer = setTimeout(() => done(new Error("setup timed out")), 12000);
+      ai.live.connect({
+        model,
         config: {
           responseModalities: [Modality.AUDIO],
-          inputAudioTranscription: {
-            languageHints: {
-              languageCodes: ["en-US", "hi-IN"],
-            },
-          },
-          outputAudioTranscription: {
-            languageHints: {
-              languageCodes: ["en-US", "hi-IN"],
-            },
-          },
+          inputAudioTranscription: transcription,
+          outputAudioTranscription: transcription,
           speechConfig: {
             voiceConfig: { prebuiltVoiceConfig: { voiceName } },
           },
@@ -953,44 +1147,60 @@ async function startServer() {
             activityHandling: LIVE_INTERRUPT ? ActivityHandling.START_OF_ACTIVITY_INTERRUPTS : ActivityHandling.NO_INTERRUPTION,
             automaticActivityDetection: { prefixPaddingMs: 200, silenceDurationMs: 700 },
           },
+          tools: [{ googleSearch: {} }, { functionDeclarations: LIVE_FUNCTIONS }],
           systemInstruction: voicePrompt(patientContext, focus),
+          ...(thinking ? { thinkingConfig: { thinkingLevel: thinking } } : {}),
         },
         callbacks: {
-          onmessage: (message: LiveServerMessage) => {
-            const serverContent = message.serverContent;
-
-            handleTranscription("patient", serverContent?.inputTranscription);
-            handleTranscription("doctor", serverContent?.outputTranscription);
-
-            const audioParts = serverContent?.modelTurn?.parts || [];
-            for (const part of audioParts) {
-              const audio = part.inlineData?.data;
-              if (audio) {
-                sendWs(clientWs, { type: "audio", audio });
-              }
-            }
-
-            if (serverContent?.interrupted) {
-              sendWs(clientWs, { type: "interrupted", interrupted: true });
-            }
-
-            if (serverContent?.turnComplete) {
-              if (pendingTranscriptions.patient) flushPending("patient");
-              if (pendingTranscriptions.doctor) flushPending("doctor");
-              sendWs(clientWs, { type: "turnComplete" });
+          onerror: (e: ErrorEvent) => {
+            if (mine !== attempt) return;
+            console.error(`Gemini Live error (${model}):`, e?.message || e);
+            if (settled) sendWs(clientWs, { type: "error", message: friendlyLiveError(e?.message) });
+          },
+          onclose: (e: CloseEvent) => {
+            if (mine !== attempt) return;
+            if (!settled) { done(new Error(`closed ${e?.code}: ${e?.reason || ""}`)); return; }
+            if (e?.code && e.code !== 1000) {
+              console.error(`Gemini Live closed (${model}, ${e.code}): ${e.reason}`);
+              sendWs(clientWs, { type: "error", message: friendlyLiveError(e.reason, e.code) });
             }
           },
+          onmessage: (message: LiveServerMessage) => {
+            if (mine !== attempt) return;
+            if (message.setupComplete) {
+              ready = true;
+              if (opened) done();
+              return;
+            }
+            onLiveMessage(message);
+          },
         },
-      });
+      }).then((s) => {
+        opened = s;
+        if (settled) { try { s.close(); } catch { /* ignore */ } return; }
+        if (ready) done();
+      }).catch((err) => done(err));
+    });
 
-      let session: Awaited<ReturnType<typeof connect>>;
-      try {
-        session = await connect(GEMINI_VOICE);
-      } catch (voiceErr) {
-        if (GEMINI_VOICE === FALLBACK_VOICE) throw voiceErr;
-        console.warn(`Voice "${GEMINI_VOICE}" failed (${(voiceErr as Error).message}); retrying with ${FALLBACK_VOICE}.`);
-        session = await connect(FALLBACK_VOICE);
+    try {
+      let lastErr: unknown = null;
+      for (const model of LIVE_MODELS) {
+        for (const voice of GEMINI_VOICE === FALLBACK_VOICE ? [GEMINI_VOICE] : [GEMINI_VOICE, FALLBACK_VOICE]) {
+          try {
+            session = await openLive(model, voice);
+            console.log(`Gemini Live ready on ${model} (voice ${voice})`);
+            break;
+          } catch (err) {
+            lastErr = err;
+            const msg = (err as Error).message || "";
+            console.warn(`Live model ${model} / voice ${voice} failed: ${msg.slice(0, 160)}`);
+            // only a voice problem is worth retrying with the other voice
+            if (!/voice/i.test(msg)) break;
+          }
+        }
+        if (session) break;
       }
+      if (!session) throw lastErr || new Error("No live model available");
 
       reports.set(report.id, report);
       await saveReports();
@@ -1018,6 +1228,7 @@ async function startServer() {
         finalizeReport(report);
         reports.set(report.id, report);
         await saveReports();
+        scheduleSync(userId, 5000);
 
         if (notifyClient) {
           sendWs(clientWs, {
@@ -1071,7 +1282,8 @@ async function startServer() {
       console.error("Error starting live session:", error);
       sendWs(clientWs, {
         type: "error",
-        message: "Unable to start Gemini Live session. Check the API key and model access.",
+        message: friendlyLiveError((error as Error)?.message),
+        fallback: "chat",
       });
       clientWs.close();
     }

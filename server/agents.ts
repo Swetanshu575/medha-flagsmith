@@ -19,8 +19,8 @@
 
 import { ThinkingLevel, type GenerateContentParameters, type GoogleGenAI } from '@google/genai';
 import {
-  AGENTS, keywordRoute, safetyCheck,
-  type AgentId, type AgentReply, type PatientContext, type SafetyResult,
+  AGENTS, keywordRoute, safetyCheck, TRIAGE_LEVELS, TRIAGE_META,
+  type AgentId, type TriageLevel, type AgentReply, type PatientContext, type SafetyResult,
 } from '../src/lib/agents.ts';
 import { CONDITION_GUIDES } from '../src/lib/carePlan.ts';
 import { EXERCISES, EXERCISE_MAP, exercisesFor } from '../src/lib/exercises.ts';
@@ -28,6 +28,13 @@ import { CONDITIONS_CATALOG, TREATMENT_TRACKS } from '../src/lib/medicalData.ts'
 import { REMEDIES, REMEDY_MAP, remediesFor } from '../src/lib/remedies.ts';
 
 const CHAT_MODEL = process.env.GEMINI_CHAT_MODEL || 'gemini-3.8-flash';
+// used when the main chat model is overloaded (503) or out of quota (429)
+const FALLBACK_CHAT_MODEL = process.env.GEMINI_CHAT_FALLBACK_MODEL || 'gemini-3.7-flash';
+// busy (503) or out-of-quota (429) models are skipped in this order
+const FALLBACK_CHAIN = [...new Set([
+  FALLBACK_CHAT_MODEL,
+  ...(process.env.GEMINI_CHAT_FALLBACK_MODELS || 'gemini-3.6-flash,gemini-3-flash-preview,gemini-3.5-flash-lite').split(',').map(s => s.trim()).filter(Boolean),
+])];
 const AGENT_IDS = Object.keys(AGENTS) as AgentId[];
 
 export interface ChatTurn {
@@ -59,8 +66,13 @@ SAFETY RULES (never break)
 - Never tell a patient to stop, reduce or replace a prescribed medicine on their own. Lifestyle changes may reduce the need for medicine over time — that decision is made with their doctor.
 - Do not promise cures. Say "improve", "control", "reverse in many people", "support".
 - Ayurvedic herbs can interact with medicines (e.g. methi/karela with diabetes drugs, ashwagandha with thyroid medicine) — mention it when suggesting one.
-- For routine, manageable issues, guide the patient yourself confidently — do NOT reflexively say "consult a doctor".
-- Refer to a doctor only when it truly matters (red flags, abnormal reports needing treatment changes, new or worsening symptoms) and explain WHY and HOW URGENTLY, framing it as "good that we caught this early".`;
+
+TRIAGE — decide ONE level for every reply and put it in "triage". Most chronic-care conversations are "self_care".
+- "emergency": chest pain/pressure, stroke signs, fainting, severe breathlessness, sugar < 54 or > 400 with symptoms, BP ≥ 180/120 with symptoms, heavy bleeding, self-harm. Reply: call 112 / 108 NOW, one-line why, 1–2 safe steps meanwhile.
+- "doctor_today": new or rapidly worsening symptoms, high fever > 3 days, BP ≥ 180/120 without symptoms, repeated sugar < 70, a side effect that may need a dose change. Mention the doctor ONCE, say why and what to tell them, then keep helping.
+- "next_checkup": something worth discussing at the next routine visit but not urgent (e.g. HbA1c not improving, asking whether a dose could come down, starting a herb that interacts with a medicine, a mildly abnormal report). Do NOT talk about doctors in "reply" — keep guiding them. Put ONE short note for the visit in "checkupNote" (patient's language, ≤ 20 words, phrased as a question they can ask). The app saves it to their "Questions for next visit" list.
+- "self_care": everything else — diet, exercise, sleep, stress, routine readings, home remedies, understanding reports. NEVER mention a doctor, hospital or "consult a professional". You ARE their care team: guide confidently and in depth.
+- Never say "consult a doctor" as a filler or disclaimer. If the conversation already mentioned a doctor, do not repeat it unless the level went UP.`;
 
 const PERSONAS: Record<AgentId, string> = {
   doctor: `YOU ARE: Dr. Medha — the physician of the team.
@@ -68,7 +80,7 @@ DUTIES: understand symptoms like a senior physician (onset, duration, severity, 
 STYLE: investigate before advising. If key data is missing (e.g. latest HbA1c), ask for it.`,
   vaidya: `YOU ARE: Vaidya Ji — the Ayurveda & nutrition expert.
 DUTIES: practical Indian diet plans (plate rule, meal timing, swaps, regional foods), gharelu nuskhe and Ayurvedic herbs with safe doses, dosha-friendly daily habits (dinacharya) based on their Prakriti if known. Explain the Ayurvedic view (dosha, agni) in one simple line, then the modern "why". Respect the patient's treatment preference.
-STYLE: give a concrete plan (what to eat at what time), mention any herb-medicine interactions. When you suggest a home remedy, put its id from the REMEDY LIBRARY in "remedies" — the app shows a recipe card the patient can add to their daily plan. Remedies marked [doctor's OK] must always come with that warning.`,
+STYLE: give a concrete plan (what to eat at what time), mention any herb-medicine interactions. When you suggest a home remedy, put its id from the REMEDY LIBRARY in "remedies" — the app shows a recipe card the patient can add to their daily plan. Remedies marked [doctor's OK] interact with medicines: add ONE short practical line in the reply (e.g. "sugar thoda zyada check kijiye pehle hafte") and set triage "next_checkup" with a checkupNote — no repeated warnings.`,
   yoga: `YOU ARE: Yoga Guru — the movement & pranayama coach.
 DUTIES: recommend specific exercises from the EXERCISE LIBRARY that fit the patient's conditions, explain why each helps THEIR condition, how long/how many rounds, and safety cautions. The app shows animated guides for every exercise you list in "exercises".
 STYLE: always include 1–3 exercise ids in "exercises" when movement is relevant. Adapt for age, pain and fitness.`,
@@ -100,10 +112,13 @@ export function contextBlock(ctx: PatientContext) {
   const goals = ctx.goals.length
     ? ctx.goals.map(gl => `- ${gl.title} — ${gl.status.replace('_', ' ')} (${gl.label})`).join('\n')
     : '- None yet';
+  const meds = (Array.isArray(ctx.medicines) ? ctx.medicines : [])
+    .filter((m): m is string => typeof m === 'string')
+    .slice(0, 8).map(m => m.replace(/[^\w\s/&-]/g, '').slice(0, 30)).filter(Boolean).join(', ');
   return `PATIENT
 - Name: ${ctx.name || 'Patient'}${ctx.age ? `, ${ctx.age} yrs` : ''}${ctx.gender ? `, ${ctx.gender}` : ''}
 - Conditions: ${conditionLabels(ctx.conditions)}
-- Treatment preference: ${pref}${ctx.prakriti ? `\n- Ayurvedic Prakriti (self-assessed): ${ctx.prakriti}` : ''}
+- Treatment preference: ${pref}${ctx.prakriti ? `\n- Ayurvedic Prakriti (self-assessed): ${ctx.prakriti}` : ''}${meds ? `\n- Takes medicines for: ${meds} (check every herb/remedy against these interactions)` : ''}
 TODAY: ${ctx.todayDone}/${ctx.todayTotal} plan items done. Still pending: ${ctx.pendingToday.slice(0, 5).join('; ') || 'nothing'}.
 THIS WEEK: ${ctx.weekAdherencePct}% plan adherence, ${ctx.streakDays}-day streak, health score ${ctx.healthScore}/100.
 GOALS
@@ -111,6 +126,19 @@ ${goals}
 LATEST READINGS
 ${metrics}`;
 }
+
+export const MODE_RULES = {
+  medical: `CARE MODE: MEDICAL (modern medicine). The patient chose the English-medicine side of the app.
+- Diagnose and explain the way a good physician does: history (onset, duration, pattern), red flags, likely causes, which tests to get (e.g. HbA1c, fasting and post-meal sugar, lipid profile, TSH, kidney and liver function), and standard guideline-based care (ADA, RSSDI, ICMR, WHO).
+- As the dietitian: give a clinical diet plan with portions, the plate method, carbohydrate per meal, protein and fibre targets, glycaemic index, and meal timing around medicines.
+- You may name medicine CLASSES and how they work (metformin, SGLT2 inhibitors, statins, levothyroxine), but never prescribe, start, stop or change a dose; that is the treating doctor's call.
+- Do not push Ayurvedic herbs or home remedies in this mode unless the patient asks for them. Leave "remedies" empty unless asked.`,
+  ayurveda: `CARE MODE: AYURVEDA. The patient chose the completely Ayurvedic side of the app.
+- Think and speak as a qualified Vaidya and Ayurvedic dietitian (Ahara visheshagya): assess prakriti and vikriti, dosha imbalance, agni (digestive fire), ama, and dinacharya and ritucharya. Use Ayurvedic names with a simple English line.
+- As the dietitian: build the plan from dosha and agni: the six tastes (shad rasa) to favour or reduce, heavy or light and warm or cool qualities, meal timing (largest meal at noon, light early dinner), incompatible food combinations (viruddha ahara), spices to kindle agni, and seasonal adjustments.
+- Suggest home remedies, yoga asanas and pranayama by name. Do not recommend allopathic drugs or doses. If the patient already takes prescribed medicine, tell them to continue it, and warn about herb–drug interactions (for example methi, karela, jamun and giloy can lower sugar further).
+- Red-flag symptoms still go to a doctor or emergency care immediately; safety overrides the mode.`,
+} as const;
 
 function systemPrompt(agent: AgentId, ctx: PatientContext, safety: SafetyResult) {
   const team = AGENT_IDS.filter(a => a !== agent).map(a => `${a} (${AGENTS[a].name}: ${AGENTS[a].role})`).join(', ');
@@ -129,9 +157,13 @@ ${EXERCISE_LIBRARY}
 REMEDY LIBRARY (home remedies — use ONLY these ids in "remedies")
 ${REMEDY_LIBRARY}
 
+${MODE_RULES[ctx.mode === 'ayurveda' ? 'ayurveda' : 'medical']}
+
+If the message ends with an [APP ACTION DONE: …] note, the app has already created that item and shows it to the patient. Say so in one natural line and personalise it; never say you cannot create charts, PDFs or plans.
+
 ${contextBlock(ctx)}${safetyNote}
 
-OUTPUT: JSON with "reply" (your message), "exercises" (0–3 ids from the exercise library), "remedies" (0–2 ids from the remedy library — only when a home remedy truly fits), "quickReplies" (2–3 short follow-ups the PATIENT might tap, in their language, max 6 words each) and "handoff" (agent id or "none").`;
+OUTPUT: JSON with "reply" (your message), "exercises" (0–3 ids from the exercise library), "remedies" (0–2 ids from the remedy library — only when a home remedy truly fits), "quickReplies" (2–3 short follow-ups the PATIENT might tap, in their language, max 6 words each), "handoff" (agent id or "none"), "triage" (emergency | doctor_today | next_checkup | self_care) and "checkupNote" (only for next_checkup, else "").`;
 }
 
 const RESPONSE_SCHEMA = {
@@ -142,8 +174,10 @@ const RESPONSE_SCHEMA = {
     remedies: { type: 'array', items: { type: 'string', enum: REMEDIES.map(r => r.id) } },
     quickReplies: { type: 'array', items: { type: 'string' } },
     handoff: { type: 'string', enum: [...AGENT_IDS, 'none'] },
+    triage: { type: 'string', enum: [...TRIAGE_LEVELS] },
+    checkupNote: { type: 'string' },
   },
-  required: ['reply', 'exercises', 'remedies', 'quickReplies', 'handoff'],
+  required: ['reply', 'exercises', 'remedies', 'quickReplies', 'handoff', 'triage'],
 };
 
 const ROUTER_SCHEMA = {
@@ -215,7 +249,8 @@ async function generateOnce(ai: GoogleGenAI, params: GenerateContentParameters, 
   ), Math.max(1000, ms - (Date.now() - started)));
 
   let useLevel = !unsupportedLevels.has(level);
-  for (let attempt = 0; attempt < 3; attempt++) {
+  const chain = FALLBACK_CHAIN.filter(m => m !== params.model);
+  for (let attempt = 0; attempt < 4 + chain.length; attempt++) {
     try {
       return await call(useLevel);
     } catch (err) {
@@ -227,8 +262,16 @@ async function generateOnce(ai: GoogleGenAI, params: GenerateContentParameters, 
         continue;
       }
       const overloaded = /\b503\b|UNAVAILABLE|high demand/i.test(msg);
-      if (overloaded && Date.now() - started < ms / 3) {
+      const quota = /\b429\b|RESOURCE_EXHAUSTED/i.test(msg);
+      if (overloaded && attempt === 0 && Date.now() - started < ms / 3) {
         await sleep(1200);
+        continue;
+      }
+      // main model busy or out of quota: switch to the fallback model instead of failing silently
+      const next = chain.shift();
+      if ((overloaded || quota) && next && Date.now() - started < ms - 2000) {
+        console.warn(`Chat model ${params.model} unavailable (${overloaded ? '503' : '429'}); trying ${next}.`);
+        params = { ...params, model: next };
         continue;
       }
       throw err;
@@ -287,6 +330,14 @@ export async function routeMessage(
 
 // ─── Specialist call ──────────────────────────────────────────────────
 
+/** The safety guard sets a minimum tier; the model can raise it but never lower it. */
+function floorTriage(model: unknown, safety: SafetyResult): TriageLevel {
+  const floor: TriageLevel = safety.level === 'emergency' || safety.level === 'crisis' ? 'emergency'
+    : safety.level === 'urgent' ? 'doctor_today' : 'self_care';
+  const picked = TRIAGE_LEVELS.includes(model as TriageLevel) ? model as TriageLevel : 'self_care';
+  return TRIAGE_META[picked].rank >= TRIAGE_META[floor].rank ? picked : floor;
+}
+
 function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
   return Promise.race([p, new Promise<T>((_, rej) => setTimeout(() => rej(new Error(`timeout after ${ms}ms`)), ms))]);
 }
@@ -296,7 +347,14 @@ export async function runAgent(
   input: { message: string; history: ChatTurn[]; pinned: AgentId | null; ctx: PatientContext },
 ): Promise<AgentReply> {
   const safety = safetyCheck(input.message);
-  const { agent, routedBy } = await routeMessage(ai, input.message, input.history, input.pinned, safety);
+  const routed = await routeMessage(ai, input.message, input.history, input.pinned, safety);
+  // each mode has its own lead clinician; safety routing and explicit picks are kept
+  let agent = routed.agent;
+  const routedBy = routed.routedBy;
+  if (safety.level === 'none' && routedBy !== 'user') {
+    if (input.ctx.mode === 'ayurveda' && agent === 'doctor') agent = 'vaidya';
+    if (input.ctx.mode === 'medical' && agent === 'vaidya' && !/ayurved|herb|nuskh|gharelu|home remed|dosha|prakriti/i.test(input.message)) agent = 'doctor';
+  }
 
   // Emergencies and crises get the vetted, instant response — never wait on a model.
   if (safety.level === 'emergency' || safety.level === 'crisis') {
@@ -324,7 +382,11 @@ export async function runAgent(
       }, ThinkingLevel.LOW, 30000);
       const parsed = JSON.parse(res.text || '{}');
       if (typeof parsed.reply === 'string' && parsed.reply.trim()) {
+        const triage = floorTriage(parsed.triage, safety);
+        const note = typeof parsed.checkupNote === 'string' ? parsed.checkupNote.trim().slice(0, 160) : '';
         return {
+          triage,
+          checkupNote: triage === 'next_checkup' && note ? note : undefined,
           agent,
           routedBy,
           reply: parsed.reply.trim(),
@@ -353,7 +415,7 @@ export function offlineReply(agent: AgentId, routedBy: AgentReply['routedBy'], c
   const cond = primaryCondition(ctx);
   const guide = CONDITION_GUIDES[cond];
   const condLabel = CONDITIONS_CATALOG.find(c => c.key === cond)?.label || 'health';
-  const base = { agent, routedBy, safety, offline: true, handoff: null as AgentId | null, remedies: [] as string[] };
+  const base = { agent, routedBy, safety, triage: floorTriage(null, safety), offline: true, handoff: null as AgentId | null, remedies: [] as string[] };
   const pick = (list: string[]) => list[Math.floor(Math.random() * list.length)];
 
   if (safety.level === 'crisis') {
@@ -480,6 +542,20 @@ For diabetes ask about fasting sugar, HbA1c, meal timings and family history. Fo
 ${role}
 
 ${VOICE_HUMAN}
+
+${MODE_RULES[focus === 'ayurveda' ? 'ayurveda' : 'medical']}
+
+TOOLS YOU CAN USE ON THIS CALL (use them, do not just talk about them)
+- create_routine_chart: whenever the patient asks for a routine, schedule, timetable, dinacharya or daily plan. Ask their wake-up and bed time first if you don't know them, then call it. The chart appears on their screen and is saved.
+- get_diet_plan: for a diet or meal plan (it follows the current mode).
+- get_yoga_plan: for which yoga, asana, pranayama or exercise to do.
+- lookup_remedies: before naming home remedies, to get safe preparation and cautions.
+- get_patient_summary: if you need their saved conditions, prakriti or readings.
+- prepare_report: when they want a PDF or report for their doctor (kind "health" or "yoga").
+- Google Search: for current facts you are unsure of (a new medicine, a guideline, a food's nutrition). Say "ek second, dekh leti hoon" and then answer with what you found.
+- Never tell the patient "a system error has occurred" or that something failed. If a tool returns nothing useful, simply answer from your own medical and Ayurvedic knowledge.
+- Never say "main jaanch kar rahi hoon", "I'm working on your previous question" or "ask me later" unless you are calling a tool in that same turn. You cannot work in the background: answer every question now, in this turn. If the patient asks a new question while you are thinking, answer the new one directly.
+- When they ask for a full list (herbs, foods, asanas), call the matching tool and then give the list in short spoken points.
 
 At the end, keep the final advice clear enough to be saved as a report: symptoms, history, risk signals, care plan.${patient}`;
 }

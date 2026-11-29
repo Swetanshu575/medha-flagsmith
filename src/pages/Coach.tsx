@@ -7,17 +7,20 @@ import { MedhaMark } from '../components/MedhaLogo';
 import AnimatedFigure from '../components/AnimatedFigure';
 import { AgentAvatar, InlineRemedy, Markdown, TypeReveal } from '../components/ui';
 import {
-  AGENTS, AGENT_LIST, HELPLINES, keywordRoute, pickHello,
+  AGENTS, AGENT_LIST, HELPLINES, TRIAGE_META, keywordRoute, pickHello,
   type AgentId, type AgentReply, type PatientContext,
 } from '../lib/agents';
 import type { CareActionKind } from '../lib/careActions';
 import { EXERCISE_MAP } from '../lib/exercises';
 import { canSpeak, speak, stopSpeaking, useDictation } from '../lib/speech';
 import {
-  genId, groupThreads, hasUserMessages, post, threadAgents,
+  addCheckupNote, genId, groupThreads, hasUserMessages, post, threadAgents,
   type AppSettings, type ChatMessage, type ChatThread, type UserProfile,
 } from '../lib/store';
 import type { Page } from '../App';
+import ModeSwitch from '../components/ModeSwitch';
+import { ToolCard } from '../components/ToolCards';
+import type { Mode } from '../lib/auth';
 
 interface Props {
   profile: UserProfile;
@@ -42,6 +45,8 @@ interface Props {
   onOpenRemedy: (id: string) => void;
   onPlay: (ids: string[]) => void;
   onNavigate: (p: Page) => void;
+  mode: Mode;
+  onModeChange: (m: Mode) => void;
 }
 
 const ROUTE_LABEL: Record<AgentReply['routedBy'], string> = {
@@ -166,7 +171,7 @@ export default function Coach(props: Props) {
     const started = Date.now();
 
     const data = await post<AgentReply & { response: string }>('/api/agents/chat', {
-      userId: profile.id, sessionId: thread.id, message: text, history, agent: agentPin, context,
+      userId: profile.id, sessionId: thread.id, message: text, history, agent: agentPin, context, mode: props.mode,
     });
 
     // a short, human "typing" pause — instant replies feel robotic
@@ -189,12 +194,16 @@ export default function Coach(props: Props) {
       handoff: data.handoff,
       safety: data.safety,
       offline: data.offline,
+      triage: data.triage,
+      checkupNote: data.checkupNote,
+      ui: (data as { ui?: ChatMessage['ui'] }).ui,
     } : {
       id: genId(),
       role: 'ai',
       content: 'Oho, connection thoda ruk gaya 😅 Internet check karke ek baar phir bhejiye — main yahin hoon. 🙏',
       createdAt: new Date().toISOString(),
     };
+    if (aiMsg.triage === 'next_checkup' && aiMsg.checkupNote) addCheckupNote(aiMsg.checkupNote, aiMsg.agent);
     setFresh(prev => new Set(prev).add(aiMsg.id));
     setMessages(prev => [...prev, aiMsg]);
     setLoading(null);
@@ -255,6 +264,7 @@ export default function Coach(props: Props) {
           <button className="icon-btn" onClick={() => props.setHistoryOpen(true)} aria-label="Conversation history"><History size={18} /></button>
           <button className="icon-btn" onClick={() => onNavigate('voice')} aria-label="Start voice call"><Phone size={17} /></button>
         </div>
+        <div style={{ marginTop: 8 }}><ModeSwitch mode={props.mode} onChange={props.onModeChange} compact /></div>
         <div className="agent-tabs" role="tablist" aria-label="Choose expert">
           <button role="tab" aria-selected={!pinned} className={`agent-tab ${!pinned ? 'on' : ''}`} onClick={() => choose(null)} style={{ ['--ac' as string]: 'var(--color-primary)', ['--as' as string]: 'var(--color-primary-50)' }}>
             <span className="dot" style={{ background: 'var(--color-primary-100)' }}>✨</span> Auto
@@ -314,7 +324,19 @@ export default function Coach(props: Props) {
                     </div>
                   )}
 
+                  {m.triage === 'doctor_today' && (!m.safety || m.safety.level === 'none') && (
+                    <div className="safety-card urgent" role="status">{TRIAGE_META.doctor_today.emoji} {TRIAGE_META.doctor_today.label}</div>
+                  )}
+
                   {isFresh ? <TypeReveal text={m.content} animate /> : <Markdown text={m.content} />}
+
+                  {m.ui && <ToolCard ui={m.ui} mode={props.mode} onPlay={onPlay} />}
+
+                  {m.triage === 'next_checkup' && m.checkupNote && (
+                    <div className="route-tag" style={{ display: 'inline-block', marginTop: 8, whiteSpace: 'normal' }} title="Saved to Profile → Questions for your next visit">
+                      📝 Saved for next check-up: {m.checkupNote}
+                    </div>
+                  )}
 
                   {m.exercises?.map(id => {
                     const ex = EXERCISE_MAP[id];
