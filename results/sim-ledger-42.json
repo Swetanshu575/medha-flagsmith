@@ -1,0 +1,18 @@
+{
+  "seed": 42,
+  "n": 600,
+  "startedAt": "2026-11-29T12:53:16.506Z",
+  "arms": {
+    "Explained": {
+      "exposures": 298,
+      "doctor_booked": 89,
+      "urgent_care_opened": 19
+    },
+    "plain": {
+      "exposures": 302,
+      "doctor_booked": 61,
+      "urgent_care_opened": 21
+    }
+  },
+  "finishedAt": "2026-11-29T12:53:30.346Z"
+}
