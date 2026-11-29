@@ -1,94 +1,110 @@
-# Medha (मेधा) · AI Health Companion
+# Medha × Flagsmith: does explaining a medical AI make patients act on it?
 
-Medha helps Indian patients with chronic lifestyle conditions (diabetes, thyroid, fatty liver, cholesterol, stress, sleep, weight, digestion, joint pain and more) **heal through daily action**. It combines Ayurveda, yoga and modern medicine, and speaks warm, hopeful Hinglish.
+**Patients ignore AI health advice they don't trust. Medha, a Hinglish AI health companion, uses Flagsmith Experimentation to test whether showing the AI's reasoning and confidence on a consultation report makes more patients book a doctor, without scaring them away from urgent care.**
 
-## The core loop
+Toggle Wars · WeMakeDevs × Flagsmith · November 2026 · **Track 01: Test Something Real**
 
-```
-Conditions ─▶ Goals ─▶ Daily plan ─▶ Actions ─▶ Progress ─▶ AI care team
-(onboarding)  (per      (timed for     (animated     (health score,   (reads goals &
-              condition) the day)       exercises,     streak, trends)  progress, adapts)
-                                        logging)
-```
+**Demo video:** <PASTE_LINK> · **Pre-registration:** [EXPERIMENT.md](EXPERIMENT.md) · **About the app:** [docs/MEDHA.md](docs/MEDHA.md)
 
-Every part of the app is aligned to the patient's goals:
+> **Ethics line.** We test how the report is shown, never what medical advice anyone gets. Both versions contain the same concerns, risk signals and care plan. Medha gives health guidance, not a diagnosis. Doctor booking in this demo is simulated: no real appointment is made and nothing is stored.
 
-- **Goals:** each condition defines measurable goals (e.g. *fasting sugar under 100*, *knee-strengthening 5 days/week*), either metric- or habit-based. See `src/lib/carePlan.ts`.
-- **Daily plan:** generated from the conditions and the treatment preference. Every habit goal is guaranteed to have at least one matching plan action.
-- **Animated exercises:** 15 condition-mapped yoga, breathing, cardio and strength exercises, rendered as animated SVG figures with breath cues, round counting and an optional Hindi voice guide. See `src/lib/exercises.ts`, `src/lib/pose.ts` and `src/components/ExercisePlayer.tsx`.
-- **Progress:** completing an exercise ticks its plan item, which moves habit goals. Logged readings move metric goals. Both feed the health score and streak.
+## In 60 seconds
 
-## Ayurveda & Yoga Healing (the **Heal** tab)
+- **The app.** Medha is a Hinglish voice and chat health companion on Gemini. Each voice consultation ends with a report: concerns, risk signals and a care plan.
+- **The question.** If the report explains *why* it flagged each risk and *how confident* it is, do patients act on it more?
+- **The experiment.** One multivariate flag, `report_style`: `plain` vs `Explained`, split 50/50 by patient identity.
+- **The safety twist.** A guardrail metric, `urgent_care_opened`, must not fall. A "winner" that pushes patients away from urgent care doesn't ship.
+- **Planned first.** The hypothesis, metrics and decision rule were committed in [EXPERIMENT.md](EXPERIMENT.md) before any traffic was sent.
 
-- **For you:** a healing path per condition. It covers the Ayurvedic view (dosha, classical name), how the condition works in the body, a yoga-therapy sequence, matching home remedies and a daily routine (dinacharya).
-- **Remedies:** 26 home remedies (gharelu nuskhe), each with ingredients, preparation, timing, *why it works*, cautions and **medicine interactions**. Strong herbs (ashwagandha, arjuna) are hidden by default and marked "doctor's OK". See `src/lib/remedies.ts`.
-- **Yoga:** condition programmes you can play as animated sessions or add to the daily plan.
-- **Prakriti:** an 8-question body-type self-check. The result is passed to every AI agent and the voice consult.
-- **Consult:** AI consultants (Vaidya Ji, Yoga Guru, Mann Mitra), an Ayurveda voice consult, guidance on finding certified practitioners (BAMS/NCISM, Yoga Certification Board, eSanjeevani) and a shareable health summary.
+## The experiment
 
-## Chats become actions
+| | |
+| --- | --- |
+| Hypothesis | Showing the AI's reasoning and confidence on the consultation report raises the share of users who book a doctor by at least 10%. |
+| Flag | `report_style`: `plain` (control) / `Explained` (variant) |
+| Unit | Patient identity: a stable `pt_<uuid>` in localStorage |
+| Exposure | `getExperimentFlag('report_style')`, fired only when a report is opened, never on page load |
+| Primary metric | `doctor_booked`: Occurrence, higher is better |
+| Guardrail | `urgent_care_opened`: must not fall |
+| Rollout | 100% of identities, 50/50 |
+| Decision rule | Ship `Explained` only if chance to win ≥ 95%, no SRM, ≥ 50 identities per arm, and the guardrail is not worse |
 
-Every exercise or remedy the care team suggests, in text chat (`exercises` / `remedies` in the agent JSON) or on a voice call (names recognised in the transcript), becomes a **care action** (`src/lib/careActions.ts`). It appears under *From your care team* on Home. One tap adds it to the daily plan, where it counts toward streaks, goals and the health score.
+**What the `Explained` variant adds:** under each risk signal, a "Why the AI flagged this" line quoting the patient's own concerns, metrics or lifestyle details from the same report, and an "AI confidence (estimate)" badge: High (2 or more supporting details), Medium (1) or Low (0). No new medical claim is generated.
 
-Conversations are stored as **threads**: one per chat, grouped by Today, Yesterday, This week and Earlier, and searchable. They are saved locally and on the server (`session_id` = thread id), and restored automatically on a new device. Endpoints: `GET /api/chat/:userId/sessions`, `GET|DELETE /api/chat/:userId/sessions/:sessionId`.
+| Plain | Explained |
+| --- | --- |
+| ![plain](docs/screenshots/01-report-plain.png) | ![explained](docs/screenshots/02-report-explained.png) |
 
-## A more human voice
+## Results
 
-- The voice consult has a "real phone call" persona: it reacts before advising, makes small talk, laughs softly at light moments (never at pain or bad news), takes short turns and closes warmly. There is also an **Ayurveda & Yoga** consult mode.
-- The live avatar follows the real audio level and shows *listening*, *thinking* and *speaking* states. Mute and end-call controls are included, and an after-call summary turns what was discussed into actions.
-- Chat replies appear word by word after a short human typing pause. They can be read aloud with the most natural Indian voice the device has. Voice typing (Hindi/English) is available in the chat box.
-- The voice is set with `GEMINI_VOICE` (default `Sulafat`, a warm voice; it falls back to `Zephyr` if unavailable).
-- **Talking over Medha works like a real call.** When you speak while she is talking, she fades out and listens (her own voice is kept out of the mic, so there is no double voice). When you stop, she finishes the point she was making, picking up at the last word gap, and then answers what you said. Each new interruption repeats this, in order. Saying "ruko", "bas" or "stop" ends what she was saying instead. Set `GEMINI_LIVE_BARGE_IN="interrupt"` for classic cut-off barge-in. The logic is in `src/lib/voicePlayer.ts`.
+Simulator ledger (`results/sim-ledger-42.json`), 600 simulated patients:
 
-## The AI care team (multi-agent)
+| Arm | Exposures | Bookings | Booking rate | Urgent-care opens |
+| --- | --- | --- | --- | --- |
+| plain | 302 (50.3%) | 61 | 20.2% | 21 (7.0%) |
+| Explained | 298 (49.7%) | 89 | 29.9% | 19 (6.4%) |
 
-| Agent | Role |
-|---|---|
-| 🩺 **Dr. Medha** | Physician: symptoms, lab reports, medicines (pros and side effects) |
-| 🌿 **Vaidya Ji** | Ayurveda and Indian diet plans, herb–medicine interaction warnings |
-| 🧘 **Yoga Guru** | Prescribes exercises from the animated library for the patient's conditions |
-| 🪷 **Mann Mitra** | Stress, sleep, health anxiety, motivation (mind–body healing) |
-| 🎯 **Lakshya Coach** | Reviews goals and adherence, weekly AI insight, next-week targets |
+Our own Bayesian check on these counts (Beta(1,1) priors): lift **+48%**, 95% credible interval **+11% to +96%**, chance to win **99.7%**. The split is 50.3 / 49.7, so no sample ratio mismatch. Urgent-care opens are level within noise (6.4% vs 7.0%).
 
-How a message flows (see `server/agents.ts`):
+Flagsmith's own results screen:
 
-1. **Raksha safety guard**: every message is checked for red flags such as chest pain, stroke signs, self-harm, or very high or low sugar. Emergencies get an instant, vetted reply with tap-to-call 112 / 108 / Tele-MANAS 14416.
-2. **Router**: the patient's chosen agent, then keyword intent, then conversation continuity, then the Gemini router.
-3. **Specialist**: shared Medha values plus the agent's persona, given the patient's live context (conditions, goals, readings, today's plan). Returns structured JSON: reply, exercise cards, quick replies and a handoff.
-4. **Resilience**: if the model is unavailable, over quota or slow, a circuit breaker switches to rule-based expert replies from the same knowledge base, so patients never wait on a dead model.
+![Flagsmith results](docs/screenshots/07-results.png)
 
-The **voice consult** (Gemini Live) loads the same patient context from SQLite, and saves a PDF report after each call.
+<FILL FROM THE FLAGSMITH RESULTS SCREEN: lift · 95% credible interval · chance to win · SRM>
 
-## Run locally
+**Verdict under the pre-registered rule:** <FILL: ship Explained / keep plain>
 
-**Prerequisites:** Node.js 20+
+**Traffic, honestly.** 600 identities were simulated by `scripts/simulate.mjs --seed 42` (IDs `sim42_*`). The simulator's declared ground truth is booking 20% (plain) vs 26% (Explained), a +30% lift, with urgent-care opens at 8% in both arms. The observed +48% is larger than +30% because 600 patients is a small sample: the credible interval is wide and includes +30%. A handful of further identities came from the developer testing the app. Every flag evaluation and event went through Flagsmith for real. **This shows the experiment pipeline works end to end. It is not evidence about real patients**, which would need real traffic.
 
-1. `npm install`
-2. Copy `.env.example` to `.env` and set `GEMINI_API_KEY`. Optional settings are `GEMINI_CHAT_MODEL` (default `gemini-3.8-flash`) and `GEMINI_LIVE_MODEL`.
-3. `npm run dev` and open http://localhost:3000
+## How Flagsmith is used (take it away and the experiment doesn't exist)
 
-Production: `npm run build && npm start`.
+| Feature | Where | What it does here |
+| --- | --- | --- |
+| Multivariate flag | `report_style` | Picks each patient's report style, with no redeploy |
+| Identities | `pt_<uuid>`, `sim42_<n>` | Sticky assignment: a patient always sees the same style |
+| Experimentation (beta) | "Explained report vs plain report" | Records exposures; computes Bayesian lift, interval, chance to win and SRM |
+| Events | `doctor_booked`, `urgent_care_opened` | Primary metric and guardrail |
+| Graceful fallback | `src/experiment/flagsmith.ts` | If Flagsmith is unreachable or the key is missing, patients get the plain report and the app keeps working |
 
-> **Free-tier note:** the Gemini free tier allows only about 20 text requests per day per model. A paid key is needed for real usage. Without one, Medha keeps working in built-in guidance mode.
+## Quick start
 
-## Project map
-
-```
-server.ts                 Express + WebSocket server, REST API, voice consult, PDF reports
-server/agents.ts          Multi-agent orchestrator: prompts, routing, safety, fallbacks, insight
-src/lib/agents.ts         Shared agent metadata, keyword router, red-flag safety guard
-src/lib/carePlan.ts       Metrics, goals, daily plan builder, progress & health score
-src/lib/exercises.ts      Exercise library (conditions, benefits, steps, cautions, keyframes)
-src/lib/pose.ts           Stick-figure kinematics (FK + IK) and animation sampling
-src/lib/database.ts       SQLite: users, conditions, chat, metric & activity logs
-src/lib/store.ts          Client persistence + server sync + agent context builder
-src/components/           Logo, AnimatedFigure, ExercisePlayer, Charts, MetricSheet, UI bits
-src/lib/remedies.ts       Home remedies, per-condition healing guides, Prakriti quiz
-src/lib/careActions.ts    Chat/voice suggestions → care actions → daily plan items
-src/lib/speech.ts         Natural read-aloud (TTS) and voice typing (dictation)
-src/pages/                Onboarding, Home, Coach, Heal, Move, Goals, Profile, Reports, Voice
+```bash
+npm install
+cp .env.example .env   # add GEMINI_API_KEY and VITE_FLAGSMITH_ENVIRONMENT_ID
+npm run dev            # http://localhost:3000
 ```
 
-Deep links: `#/heal`, `#/goals`, `#/move`, `#/coach`, `#/play/<exerciseId>` (e.g. `#/play/anulom_vilom`), `#/remedy/<remedyId>` (e.g. `#/remedy/methi_water`).
+Then:
 
-*Medha provides health guidance, not a diagnosis. It never advises stopping prescribed medicines. In an emergency, call 112.*
+- `npm run check` runs the silent-failure checks below.
+- `npm run simulate -- --n 600 --seed 42` sends simulated traffic. Only run it against your own experiment. Add `--dry` to preview without sending anything.
+
+## Five silent failures we guard against (`npm run check`)
+
+| # | Failure | Our guard |
+| --- | --- | --- |
+| 1 | A variant without a key records nothing | The checker asks Flagsmith for 20 test identities; both variants must come back |
+| 2 | An event-name mismatch is silently ignored | Names live in one constants file and are sent only through `track()` |
+| 3 | No identify before the flag read | `identify()` always runs before `getExperimentFlag()` |
+| 4 | Events sent to the wrong URL | Cloud defaults; any custom URL is flagged |
+| 5 | Buffered events lost when the tab closes | `flushEvents()` on pagehide, right after booking, and in the simulator |
+
+![check](docs/screenshots/08-check-pass.png)
+
+## Repo layout (experiment parts)
+
+| Path | What |
+| --- | --- |
+| `src/experiment/constants.ts` | Flag, variant and event names, matching Flagsmith exactly |
+| `src/experiment/flagsmith.ts` | Patient ID, init, identify, exposure, events, flush |
+| `src/experiment/ReportView.tsx` | The two report styles, the demo booking form and the urgent-care panel |
+| `src/pages/Reports.tsx` | Where the report is shown |
+| `scripts/check-experiment.mjs` | Silent-failure checks |
+| `scripts/simulate.mjs` | Seeded traffic simulator |
+| `EXPERIMENT.md` | Pre-registration |
+| `results/` | Simulator ledgers |
+| `docs/MEDHA.md` | The full Medha app documentation |
+
+## Credits
+
+Ideas inspired by public Toggle Wars entries: pre-registration (Preflight), guardrail metrics (ToggleSense) and the silent-failure list (Trial). No code was copied. Built by Swetanshu Prasad for Toggle Wars 2026.
