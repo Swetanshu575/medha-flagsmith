@@ -4,7 +4,7 @@
 
 Toggle Wars · WeMakeDevs × Flagsmith · November 2026 · **Track 01: Test Something Real**
 
-**Demo video:** <PASTE_LINK> · **Pre-registration:** [EXPERIMENT.md](EXPERIMENT.md) · **About the app:** [docs/MEDHA.md](docs/MEDHA.md)
+**Demo video:** https://drive.google.com/file/d/15k4dr59y8QPAsiT171N3HIk6qg2YTIey/view?usp=sharing· **Pre-registration:** [EXPERIMENT.md](EXPERIMENT.md) · **About the app:** [docs/MEDHA.md](docs/MEDHA.md)
 
 > **Ethics line.** We test how the report is shown, never what medical advice anyone gets. Both versions contain the same concerns, risk signals and care plan. Medha gives health guidance, not a diagnosis. Doctor booking in this demo is simulated: no real appointment is made and nothing is stored.
 
