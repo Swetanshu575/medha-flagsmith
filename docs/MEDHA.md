@@ -66,6 +66,7 @@ The **voice consult** (Gemini Live) loads the same patient context from SQLite, 
 1. `npm install`
 2. Copy `.env.example` to `.env` and set `GEMINI_API_KEY`. Optional settings are `GEMINI_CHAT_MODEL` (default `gemini-3.8-flash`) and `GEMINI_LIVE_MODEL`.
 3. `npm run dev` and open http://localhost:3000
+4. Log in with any mobile number. Until an SMS provider is connected, the 6-digit code is printed in the server terminal (see [Logging in](../README.md#logging-in)).
 
 Production: `npm run build && npm start`.
 

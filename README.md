@@ -88,7 +88,36 @@ cp .env.example .env   # add GEMINI_API_KEY and VITE_FLAGSMITH_ENVIRONMENT_ID
 npm run dev            # http://localhost:3000
 ```
 
-Then:
+Then open the app and log in (see below).
+
+### Logging in
+
+Medha uses mobile number + OTP. There are no passwords and no other sign-up form.
+
+1. Enter a 10-digit Indian mobile number (or a full `+country` number) and tap **Send code**.
+2. Enter the 6-digit code. A new number gets the short onboarding; a returning number opens its saved profile.
+3. The login lasts 30 days on that device. **Profile → Log out** ends it.
+
+Where the code comes from:
+
+| Setup | Code is |
+| --- | --- |
+| Default (`OTP_PROVIDER="dev"`) | Printed in the server terminal. Add `OTP_DEV_SHOW="true"` to also show it on the login screen while testing locally |
+| Supabase Phone auth with an SMS provider, `OTP_PROVIDER` removed | Sent by SMS |
+
+Once a number has logged in, its data can only be read with that login's token, so one patient can't open another's profile, chats or reports.
+
+### Saving to Supabase (optional)
+
+1. Create a Supabase project and run [`supabase/schema.sql`](supabase/schema.sql) once in its SQL editor. It creates eight tables (patients, conditions, observations, encounters, adherence, routine charts, profile history, clinical snapshots) with Row Level Security on.
+2. Put `SUPABASE_URL`, `SUPABASE_ANON_KEY` and `SUPABASE_SERVICE_ROLE_KEY` (the `sb_secret_...` key) in `.env`. The secret key stays on the server.
+3. Restart. Data is cleaned (units, duplicates, ICD-10 and LOINC codes, contact details removed from chat text) and synced about 20 seconds after each change. **Reports → Sync now** forces it.
+
+Without Supabase, everything still works and is stored locally in `data/medha.db`.
+
+On a deployed server, set the same variables in the host's environment settings, set a long random `OTP_SECRET`, and never set `OTP_DEV_SHOW`.
+
+### Other commands
 
 - `npm run check` runs the silent-failure checks below.
 - `npm run simulate -- --n 600 --seed 42` sends simulated traffic. Only run it against your own experiment. Add `--dry` to preview without sending anything.
